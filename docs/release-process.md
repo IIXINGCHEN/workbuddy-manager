@@ -145,19 +145,21 @@ v2.19.3 追加 0117。核对个人与企业账单，区分可用、专属和冻�
 `54610e449e0e4bb1bfc348eeb6e029de03135e0df152afd7905a79d84a200d15`，源码标识为
 `d839a67009fc31a312de15bdcef20d042bc297b32b26829883bad1cd6595599a`。
 
-0120 补丁（基于 v2.19.3 + 0119）修正 6004 模型级限流的边界：无重置时间时仍只锁模型并按模型级有界退避，
-不再回落账号级冷却或依赖 `softStreak`；带 `resetAt` 字段（秒/毫秒）的响应可直接解析恢复时刻，
-英文重置文案支持 UTC / UTC±N / 数字偏移，`errorCode` 别名与 `code` 同口径。重放验证产物 SHA-256 为
-`c2d1bc83fccb14ee816d49b4d7b5ec2ab21fc8df144430a35bc977aa33287b94`，源码标识为
-`9e47a3a6ab3e73d9f4f4a455d57c6291547328c7a8193f96548b959ae4e5510b`（待维护者上传附件后生效）。
+v2.20.0 在上述 v2.19.4 基线上依次应用 0120 至 0128，合计 127 份补丁，保留 0118 的空号。
 
-0121 补丁（基于 0120）加入账号 priority 优先级分层选号与账号路由策略（加权轮询/轮询/优先填满、亲和性开关与 TTL、层级故障转移 fail_closed/tier_fallback），兼容单账号与固定名额模式。重放验证产物 SHA-256 为
-`c3eadcb579c2a455a5e4ff73ece9d5c7780baebaa70458ee5183f26a7e3a6e44`，源码标识为
-`273ba071ab9fe7d9ddc2db0b3543f5cbba8868a2daa716913a81ecb4f601c9f3`（待维护者上传附件后生效）。
+- 0120、0121、0122 分别增加模型冷却时间解析、账号优先级及路由策略、生成请求直连开关。
+- 0123 把旧状态文件测试的冷却时间改为相对时间。0124 处理个人账单中已用积分的微小尾差。0125 修复 Windows 启动脚本误报成功。
+- 0126 加强线路绑定、优先级和热加载的校验，避免把拒绝或中断当作可重发请求。0127 增加按账号统计的低缓存保护。0128 统一两份路由测试的 Go 格式。
 
-0122 补丁（基于 0121）加入流量分类与推理直连开关（`upstream.inference_direct` / `WB2A_INFERENCE_DIRECT`）：开启后聊天与图片/视频生成请求使用独立直连连接池且不回退账号代理，账号任务/视频任务查询仍走账号绑定线路；`/status` 暴露运行期实际值并支持配置热重载。重放验证产物 SHA-256 为
-`c4d44c9aae66b1978293c5a31224f1e1da7d995e43342c01bb2e0d5fdbaa36a3`，源码标识为
-`18f10f9a27a812defe47d4b4ae08d69151964182968e20bc922071ac902ffe9f`（待维护者上传附件后生效）。
+配套附件 SHA-256 为
+`d82984c38ea2870ed6fbdf671a0010b9f2b4c6cb1904f3b63a717b9141ebff25`，源码标识为
+`ca1eb83260984575ea10717087fbf23354fedfe2c12affa29be6480e537e9985`。
+用相同源文件、权限、工具链和以下固定说明重打包时，压缩包及成员均使用固定时间戳。
+
+```sh
+python dev/pack_fixed_upstream_src.py /path/to/v2.19.4/upstream -o /path/to/output \
+  --stamp 'v2.20.0: account priorities, routing and proxy controls, model cooldowns, precise balances, cache guard and startup checks'
+```
 
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
