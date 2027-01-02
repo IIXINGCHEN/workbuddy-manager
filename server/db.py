@@ -1310,13 +1310,15 @@ def executemany(sql: str, seq: Iterable[Iterable[Any]]) -> None:
 
 
 # ── settings ─────────────────────────────────────────────
-def get_setting(key: str, default: Any = None) -> Any:
+def get_setting(key: str, default: Any = None, *, strict: bool = False) -> Any:
     row = query_one('SELECT value FROM settings WHERE key = ?', (key,))
     if not row:
         return default
     try:
         return json.loads(row['value'])
     except Exception:
+        if strict:
+            raise
         return default
 
 

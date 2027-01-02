@@ -205,7 +205,16 @@ def save_model_map(body: dict[str, str], user: dict = Depends(security.require_a
 # ── 限流自动回退（6004 / model_cooling）────────────────────
 @router.get('/settings/rate-fallback')
 def get_rate_fallback(user: dict = Depends(security.current_user)) -> dict:
-    return db.get_setting(ratefallback.SETTING_KEY, {}) or {}
+    return ratefallback.load_map()
+
+
+@router.get('/settings/rate-fallback/status')
+def rate_fallback_status(user: dict = Depends(security.current_user)) -> dict:
+    """配置异常时不能以空表覆盖已有规则。"""
+    try:
+        return ratefallback.configuration()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail='无法读取限流回退配置，请检查配置后重试') from exc
 
 
 @router.post('/settings/rate-fallback')

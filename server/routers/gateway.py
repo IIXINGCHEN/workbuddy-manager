@@ -145,6 +145,7 @@ class _UpstreamFailure(NamedTuple):
     headers: dict[str, str]
     provider_rate: bool = False
     request_rejected: bool = False
+    model_cooling: bool | None = None
 
     @property
     def missing_model(self) -> bool:
@@ -181,6 +182,13 @@ def _embedded_pool_error(data: dict, raw: str) -> dict | None:
 
 def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailure | None:
     """三个协议统一判断上游的 HTTP 错误，再按各自格式返回。成功路径不读正文。"""
+    failure = _classify_http_failure(resp, data, text)
+    if failure and failure.status in (429, 503):
+        return failure._replace(model_cooling=ratefallback.model_cooling(resp.status_code, data))
+    return failure
+
+
+def _classify_http_failure(resp, data: object, text: str | None) -> _UpstreamFailure | None:
     status = resp.status_code
     if _is_credit_reserve(status, data):
         return _UpstreamFailure(status, _reserve_error_body(), _reserve_log_text(data), {})

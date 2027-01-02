@@ -66,11 +66,11 @@ class RateFallbackConfigTest(unittest.TestCase):
         return mock.patch.object(
             db,
             'get_setting',
-            side_effect=lambda k, d=None: val if k == ratefallback.SETTING_KEY else d,
+            side_effect=lambda k, d=None, **kw: val if k == ratefallback.SETTING_KEY else d,
         )
 
     def test_opt_in_empty_default(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=False), self._with_setting(None):
+        with mock.patch.dict(os.environ, {}, clear=False), self._with_setting(ratefallback._MISSING):
             os.environ.pop('WB_RATE_FALLBACK_ENABLED', None)
             os.environ.pop('WB_RATE_FALLBACK_MAP', None)
             self.assertEqual(ratefallback.load_map(), {})
@@ -81,14 +81,10 @@ class RateFallbackConfigTest(unittest.TestCase):
         self.assertEqual(
             ratefallback.validate({
                 ' cn:deepseek-v4.1-flash ': ' cn:deepseek-v4.1-flash-paid ',
-                'deepseek-v4.1-flash': 'deepseek-v4.1-flash-paid',
                 'global:deepseek-v4.1-flash': 'global:deepseek-v4.1-flash-sg',
-                '': 'ignored',
-                'ignored': '',
             }),
             {
                 'cn:deepseek-v4.1-flash': 'cn:deepseek-v4.1-flash-paid',
-                'deepseek-v4.1-flash': 'deepseek-v4.1-flash-paid',
                 'global:deepseek-v4.1-flash': 'global:deepseek-v4.1-flash-sg',
             },
         )
@@ -109,7 +105,7 @@ class RateFallbackConfigTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False), self._with_setting(cfg):
             os.environ.pop('WB_RATE_FALLBACK_ENABLED', None)
             os.environ.pop('WB_RATE_FALLBACK_MAP', None)
-            self.assertEqual(ratefallback.target_for('deepseek-v4.1-flash', {'realm': ''}), 'deepseek-v4.1-flash-paid')
+            self.assertEqual(ratefallback.target_for('deepseek-v4.1-flash', {'realm': ''}), 'cn:deepseek-v4.1-flash-paid')
             self.assertEqual(ratefallback.target_for('deepseek-v4.1-flash', {'realm': 'cn'}), 'cn:deepseek-v4.1-flash-paid')
             self.assertEqual(ratefallback.target_for('cn:deepseek-v4.1-flash', {'realm': 'cn'}), 'cn:deepseek-v4.1-flash-paid')
             self.assertEqual(ratefallback.target_for('cn:deepseek-v4.1-flash', {'realm': ''}), 'cn:deepseek-v4.1-flash-paid')
@@ -130,10 +126,8 @@ class RateFallbackConfigTest(unittest.TestCase):
     def test_env_map_override_and_cross_realm_guard(self) -> None:
         env = {'WB_RATE_FALLBACK_MAP': json.dumps({
             'global:deepseek-v4.1-flash': 'global:deepseek-v4.1-flash-sg',
-            'cn:a': 'global:b',
-            'global:x': 'cn:y',
         })}
-        with mock.patch.dict(os.environ, env, clear=False), self._with_setting(None):
+        with mock.patch.dict(os.environ, env, clear=False), self._with_setting(ratefallback._MISSING):
             os.environ.pop('WB_RATE_FALLBACK_ENABLED', None)
             self.assertEqual(
                 ratefallback.target_for('global:deepseek-v4.1-flash', {'realm': 'global'}),
@@ -143,11 +137,53 @@ class RateFallbackConfigTest(unittest.TestCase):
             self.assertIsNone(ratefallback.target_for('cn:a', {'realm': 'cn'}))
             self.assertIsNone(ratefallback.target_for('global:x', {'realm': 'global'}))
 
+    def test_invalid_or_unreadable_settings_never_revive_environment_rules(self) -> None:
+        env = {'WB_RATE_FALLBACK_MAP': '{"a":"b"}', 'WB_RATE_FALLBACK_ENABLED': 'yes'}
+        with mock.patch.dict(os.environ, env):
+            with self._with_setting(ratefallback._MISSING):
+                self.assertEqual(settings.rate_fallback_status({}), {
+                    'rules': {'a': 'b'}, 'source': 'environment', 'enabled': True,
+                })
+            for value in (None, 42, ['a'], {'a': None}, {'a': ['b']}, {'a': 'global:b'}):
+                with self.subTest(value=value), self._with_setting(value):
+                    self.assertEqual(ratefallback.load_map(), {})
+                    with self.assertRaises(HTTPException) as err:
+                        settings.rate_fallback_status({})
+                    self.assertEqual(err.exception.status_code, 503)
+            with mock.patch.object(db, 'get_setting', side_effect=RuntimeError('DB')):
+                self.assertEqual(ratefallback.load_map(), {})
+            os.environ['WB_RATE_FALLBACK_ENABLED'] = 'off'
+            with self._with_setting({'a': 'b'}):
+                self.assertEqual(ratefallback.load_map(), {})
+                self.assertEqual(settings.rate_fallback_status({}), {
+                    'rules': {'a': 'b'}, 'source': 'database', 'enabled': False,
+                })
+
+    def test_only_explicit_allowed_destinations_in_same_realm(self) -> None:
+        for invalid in (
+            {'a': 'cn:global:b'}, {'cn:x': 'cn:'}, {' ': 'b'}, {'a': ''}, {'cn:a': 'b', 'a': 'c'},
+            {'a': 'a*'}, {'a': 'b\nc'}, {'a': 'other:b'}, {'a': 'b' * 257}, {123: 'b'},
+            {f'source{i}': 'b' for i in range(257)},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ratefallback.validate(invalid)
+        self.assertEqual(ratefallback.validate({'a': 'b', 'cn:a': 'cn:b'}), {'a': 'b'})
+        with self._with_setting({'a': 'b', 'global:a': 'global:b'}), mock.patch.dict(
+            os.environ, {'WB_RATE_FALLBACK_ENABLED': 'true'}
+        ):
+            self.assertIsNone(ratefallback.target_for('cn:a', {'models': ['a']}))
+            self.assertIsNone(ratefallback.target_for('a', {'models': ['global:b']}))
+            self.assertIsNone(ratefallback.target_for('a', {'realm': 'global'}))
+            self.assertIsNone(ratefallback.target_for('global:a', {'realm': 'cn'}))
+            self.assertIsNone(ratefallback.target_for('global:a', {'models': ['cn:b']}))
+            self.assertEqual(ratefallback.target_for('a', {'models': ['b']}), 'cn:b')
+            self.assertEqual(ratefallback.target_for('global:a', {'realm': 'global', 'models': ['b']}), 'global:b')
+
     def test_settings_endpoints_and_pgsync_allowlist(self) -> None:
         self.assertIn(ratefallback.SETTING_KEY, pgsync._SETTING_ALLOWLIST)
         stored: dict[str, object] = {}
         with (
-            mock.patch.object(db, 'get_setting', side_effect=lambda k, d=None: stored.get(k, d)),
+            mock.patch.object(db, 'get_setting', side_effect=lambda k, d=None, **kw: stored.get(k, d)),
             mock.patch.object(db, 'set_setting', side_effect=lambda k, v: stored.__setitem__(k, v)),
         ):
             self.assertEqual(settings.get_rate_fallback(user={'role': 'viewer'}), {})
@@ -175,13 +211,13 @@ class RateFallbackPredicateTest(unittest.TestCase):
             self._fail(429, {'error': {'type': 'rate_limit_error', 'code': 'rate_limit_exceeded', 'message': '6004: 当前模型已达到请求频率限制，请 100 秒后再试。', 'retry_after': 100}}, provider_rate=True),
             self._fail(429, {'error': {'code': 'rate_limit_exceeded', 'reason': 'model_cooling', 'message': 'cooling'}}, provider_rate=True),
             self._fail(503, {'error': {'code': 'no_healthy_account', 'reason': 'model_cooling', 'message': 'cooling'}}),
-            self._fail(503, {'error': {'code': 'no_healthy_account', 'reason': 'unavailable', 'message': 'unavail'}}, headers={'Retry-After': '120'}),
         ]
         for f in cases:
             self.assertTrue(ratefallback.should_fallback(f), f)
 
     def test_should_fallback_false_cases(self) -> None:
         cases = [
+            self._fail(503, {'error': {'code': 'no_healthy_account', 'reason': 'unavailable', 'message': 'unavail'}}, headers={'Retry-After': '120'}),
             self._fail(429, {'error': {'code': 'rate_limit_exceeded', 'reason': 'model_busy'}}, provider_rate=True),
             self._fail(429, {'error': {'code': 'rate_limit_exceeded', 'message': 'generic slow down'}}),
             self._fail(503, {'error': {'code': 'no_healthy_account', 'reason': 'unavailable', 'message': 'unavail'}}),
@@ -196,13 +232,43 @@ class RateFallbackPredicateTest(unittest.TestCase):
         for f in cases:
             self.assertFalse(ratefallback.should_fallback(f), f)
 
+    def test_ambiguous_errors_are_checked_before_sanitizing(self) -> None:
+        for status, body in (
+            (503, {'error': {'code': 'no_healthy_account', 'reason': 'model_cooling'}, 'code': 401}),
+            (503, {'error': {'code': 'no_healthy_account', 'reason': 'model_cooling', 'error_code': '11102'}}),
+            (429, {'error': {'code': 'rate_limit_exceeded', 'reason': 'model_cooling', 'errorCode': 14003}}),
+            (429, {'error': {'code': 6004, 'errCode': 14003}}),
+            (429, {'error': {'code': 6004, 'reason': 'reauth'}}),
+            (429, {'error': {'code': 6004, 'message': 'invalid_token: token revoked'}}),
+            (429, {'error': {'message': 'diagnostic line 6004: not a model error'}}),
+            (429, {'error': {'code': 'rate_limit_exceeded', 'message': '{"code":6004,"success":true}'}}),
+            (429, {'error': {'code': 'rate_limit_exceeded', 'message': '{"code":6004,"reason":"paused"}'}}),
+            (429, {'code': 6004, 'choices': [{'message': {'content': 'answer'}}]}),
+            (429, {'error': {'code': 6004}, 'success': True}),
+            (429, {'error': {'reason': 'model_cooling', 'code': 'channel_check_rejected'}}),
+            (400, {'error': {'code': '6004'}}),
+            (200, {'error': {'code': '6004'}}),
+        ):
+            with self.subTest(status=status, body=body):
+                failure = gateway._http_failure(_FakeResp(status, body), body)
+                self.assertFalse(ratefallback.should_fallback(failure))
+        self.assertFalse(ratefallback.should_fallback(self._fail(429, {}, text='6004: model rate limit')))
+        for status, body in (
+            (429, {'error': {'code': 'rate_limit_exceeded', 'message': '{"code":"6004","msg":"limit"}'}}),
+            (429, {'error': {'type': 'api_error', 'code': 'rate_limit_exceeded', 'message': '6004: model rate limit'}}),
+            (429, {'error': {'reason': 'model_cooling', 'code': 'rate_limit_exceeded'}}),
+            (503, {'error': {'reason': 'model_cooling', 'code': 'no_healthy_account'}}),
+        ):
+            with self.subTest(status=status, body=body):
+                self.assertTrue(ratefallback.should_fallback(gateway._http_failure(_FakeResp(status, body), body)))
+
 
 class RateFallbackAsyncTest(unittest.IsolatedAsyncioTestCase):
     def _patch_cfg(self):
         cfg = {'cn:deepseek-v4.1-flash': 'cn:deepseek-v4.1-flash-paid'}
         return (
             mock.patch.dict(os.environ, {}, clear=False),
-            mock.patch.object(db, 'get_setting', side_effect=lambda k, d=None: cfg if k == ratefallback.SETTING_KEY else d),
+            mock.patch.object(db, 'get_setting', side_effect=lambda k, d=None, **kw: cfg if k == ratefallback.SETTING_KEY else d),
         )
 
     async def test_post_retries_once_on_6004(self) -> None:
@@ -226,7 +292,7 @@ class RateFallbackAsyncTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mapped, 'cn:deepseek-v4.1-flash-paid')
         self.assertEqual(body['model'], 'cn:deepseek-v4.1-flash-paid')
 
-    async def test_post_retries_on_503_unavailable_only_with_retry_after(self) -> None:
+    async def test_post_never_retries_on_ambiguous_503_even_with_retry_after(self) -> None:
         seen: list[str] = []
         r1 = _FakeResp(503, {'error': {'code': 'no_healthy_account', 'reason': 'unavailable'}}, headers={'Retry-After': '100'})
         r2 = _FakeResp(200, {'id': 'ok', 'choices': []})
@@ -241,10 +307,10 @@ class RateFallbackAsyncTest(unittest.IsolatedAsyncioTestCase):
                 key={'realm': 'cn'}, mapped='cn:deepseek-v4.1-flash',
                 http_failure_fn=gateway._http_failure, timeout_fn=lambda: 10.0,
             )
-        self.assertEqual(seen, ['cn:deepseek-v4.1-flash', 'cn:deepseek-v4.1-flash-paid'])
-        self.assertEqual(resp.status_code, 200)
-        self.assertIsNone(failure)
-        self.assertEqual(mapped, 'cn:deepseek-v4.1-flash-paid')
+        self.assertEqual(seen, ['cn:deepseek-v4.1-flash'])
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(failure.status, 503)
+        self.assertEqual(mapped, 'cn:deepseek-v4.1-flash')
 
         seen2: list[str] = []
         r3 = _FakeResp(503, {'error': {'code': 'no_healthy_account', 'reason': 'unavailable'}})
