@@ -151,6 +151,10 @@ v2.19.3 追加 0117。核对个人与企业账单，区分可用、专属和冻�
 `c2d1bc83fccb14ee816d49b4d7b5ec2ab21fc8df144430a35bc977aa33287b94`，源码标识为
 `9e47a3a6ab3e73d9f4f4a455d57c6291547328c7a8193f96548b959ae4e5510b`（待维护者上传附件后生效）。
 
+0121 补丁（基于 0120）加入账号 priority 优先级分层选号与账号路由策略（加权轮询/轮询/优先填满、亲和性开关与 TTL、层级故障转移 fail_closed/tier_fallback），兼容单账号与固定名额模式。重放验证产物 SHA-256 为
+`f8e1e6ebd0bd5f023b6169d17f7091084bfc4955ff94d6134315b19edce3c02c`，源码标识为
+`97cca853354d953dab12ce810bb0bcef94be961711a0f13dbd60d57abbdc0fbe`（待维护者上传附件后生效）。
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、
