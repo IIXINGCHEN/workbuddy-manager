@@ -22,7 +22,8 @@ import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from inspect import isawaitable
 
 from .. import config
 
@@ -44,7 +45,7 @@ def _route_label(route: str) -> str:
     r = str(route or '')
     if r == config.DIRECT_ROUTE:
         return DIRECT_LABEL
-    if r in (DIRECT_LABEL, GLOBAL_LABEL) and r in config.proxy_routes():
+    if r in (DIRECT_LABEL, GLOBAL_LABEL):
         return f'route:{r}'
     return r
 
@@ -84,7 +85,7 @@ class RouteDecision:
     route：日志/指标用的稳定标签（线路名、``direct``、``global``）。
     source：决定来源，便于排障（bound / pool / global / fallback / failover）。
     """
-    proxy: str | None
+    proxy: str | None = field(repr=False)
     route: str
     source: str
     klass: str = ''
@@ -360,26 +361,26 @@ def _apply_health(auth: dict, klass: str, proxy: str | None, route: str,
 
 
 _TRANSPORT_ERROR_NAMES = frozenset({
-    'ConnectError', 'ConnectTimeout', 'ReadTimeout', 'WriteTimeout', 'PoolTimeout',
-    'ReadError', 'WriteError', 'RemoteProtocolError', 'LocalProtocolError',
-    'ProxyError', 'NetworkError', 'TimeoutError', 'ConnectionError', 'Timeout',
-    'OSError', 'TransportError',
+    'ConnectError', 'ConnectTimeout', 'ReadTimeout', 'WriteTimeout',
+    'ReadError', 'WriteError', 'RemoteProtocolError', 'NetworkError',
+    'TimeoutError', 'ConnectionError', 'OSError',
 })
 
 
 def _is_transport_error(exc: BaseException) -> bool:
-    """是否属于链路/代理层失败（只有这类失败才计入线路健康与触发切换）。
+    """只有链路异常计入冷却。HTTP 拒绝、代理策略拒绝和本端校验失败均不计入。"""
+    return any(cls.__name__ in _TRANSPORT_ERROR_NAMES for cls in type(exc).__mro__)
 
-    代理错配、DNS、连接拒绝、超时与协议握手失败都在此类；请求体校验等应用
-    异常不应把健康线路打进冷却。
-    """
-    for cls in type(exc).__mro__:
-        if cls.__name__ in _TRANSPORT_ERROR_NAMES:
-            return True
-        mod = str(getattr(cls, '__module__', ''))
-        if mod.startswith(('httpx', 'httpcore', 'socksio', 'anyio')):
-            return True
-    return False
+
+def _can_failover(exc: BaseException) -> bool:
+    """仅对建连失败换线。读写异常时上游可能已经处理，代理拒绝也不得换线绕过。"""
+    if getattr(exc, 'response', None) is not None:
+        return False
+    # 旧版自定义客户端用 ConnectionError 表示建连失败。它的子类中还有断流、
+    # 写入失败等异常，不能用 isinstance 将这些异常当成未发送。
+    return type(exc) in (ConnectionError, ConnectionRefusedError) or type(exc).__name__ in (
+        'ConnectError', 'ConnectTimeout',
+    )
 
 
 def select_route(auth: dict, klass: str = 'account') -> RouteDecision:
@@ -389,42 +390,22 @@ def select_route(auth: dict, klass: str = 'account') -> RouteDecision:
     if mode == 'direct':
         return RouteDecision('', DIRECT_LABEL, 'class-direct', kind, failover_mode(kind),
                              explicit=True)
-    if mode == 'proxy':
-        cooling = {_raw_route_name(x) for x in cooling_routes()}
-        try:
-            proxy, route, source = config.resolve_account_proxy_route(
-                auth, require_proxy=True,
-                exclude=frozenset(cooling) if cooling else None)
-        except ValueError as exc:
-            if '冷却' in str(exc):
-                alt = _failover_decision(auth, kind, '')
-                if alt is not None:
-                    return alt
-                raise EgressError(
-                    f'代理池所有线路均处于冷却期（failover={failover_mode(kind)}），'
-                    f'已拒绝发出请求') from exc
-            raise
-        route = _decision_label(route, source)
-        return _apply_health(auth, kind, proxy, route, source or 'proxy', explicit=True)
-
-    # inherit：沿用既有优先级（绑定线路 → 代理池 → 全局 → 直连），只加健康过滤。
+    # 只有池中所有候选线路都在冷却时才允许按策略切换。绑定线路缺失、停用、
+    # 配置错误均原样拒绝，避免根据用户可控的线路名或错误文案决定是否直连。
     cooling = {_raw_route_name(x) for x in cooling_routes()}
     try:
         proxy, route, source = config.resolve_account_proxy_route(
-            auth, exclude=frozenset(cooling) if cooling else None)
-    except ValueError as exc:
-        # 代理池里所有线路都在冷却：交给故障切换策略决定，不要静默走全局/直连。
-        if '冷却' in str(exc):
-            alt = _failover_decision(auth, kind, '')
-            if alt is not None:
-                return alt
-            raise EgressError(
-                f'代理池所有线路均处于冷却期（failover={failover_mode(kind)}），'
-                f'已拒绝发出请求') from exc
-        raise
-    route = _decision_label(route, source)
-    explicit = bool(route and route not in (DIRECT_LABEL,)) or (source in ('global', 'bound-direct'))
-    return _apply_health(auth, kind, proxy, route, source or 'inherit', explicit=explicit)
+            auth, require_proxy=mode == 'proxy',
+            exclude=frozenset(cooling) if cooling else None)
+    except config.ProxyPoolCooling as exc:
+        alt = _failover_decision(auth, kind, '')
+        if alt is not None:
+            return alt
+        raise EgressError(
+            f'代理池所有线路均处于冷却期（failover={failover_mode(kind)}），'
+            f'已拒绝发出请求') from exc
+    label = _decision_label(route, source)
+    return _apply_health(auth, kind, proxy, label, source, explicit=proxy is not None)
 
 
 # ── 请求级路由上下文与客户端包装 ─────────────────────────────────────
@@ -479,14 +460,14 @@ class BoundClient:
 
     · 每类流量（inference/account）的出口由 `select_route` 决定后绑定到这里；
     · 并发/速率限制在真正发请求前排队；
-    · 传输异常交给 `handle_transport_failure`：按 failover 策略返回替换客户端
+    · 仅在建连失败且显式允许时，按 failover 策略换线一次
       （pool=池内换线 / direct=显式允许直连 / fail_closed=抛出明确错误）；
     · 收到任何 HTTP 响应（含 4xx/5xx）视为线路可达，记录延迟样本；
     · 其余属性透传给底层 httpx 客户端。
     """
 
     def __init__(self, client, decision: RouteDecision, *, auth: dict | None = None,
-                 uid: str = '', klass: str = 'account', factory=None,
+                 uid: str = '', klass: str = '',
                  timeout=None, connect=None, lane: str = '') -> None:
         self._client = client
         self.decision = decision
@@ -497,99 +478,57 @@ class BoundClient:
         self.egress_kind = klass if klass else (decision.klass or 'account')
         self.egress_failover = decision.failover
         self._auth = dict(auth or {})
-        self._factory = factory
         self._timeout = timeout
         self._connect = connect
         self._lane = lane
-        self._release_cb = None
-        self._held_cm = None
-        self._ctx_owner = None
         self._entered_client = None
-        self._failover_client = None
+        self._streams: set[ProxiedResponse] = set()
+        self.before_request = None
 
     def __getattr__(self, name: str):
-        target = getattr(self, '_entered_client', None) or self._client
-        return getattr(target, name)
-
-    async def __aenter__(self):
-        # 兼容 `async with bound as client: await client.post(...)`：进入上下
-        # 文时获取并发/速率名额并保持到退出；attempt_request 识别已持有名额，
-        # 不再重复获取（否则 account_concurrency=1 会自锁）。
-        self._held_cm = await limiter.acquire(
-            route=self.decision.route, account_id=self.egress_uid, klass=self.egress_kind)
-        ctx = self._client
-        enter = getattr(ctx, '__aenter__', None)
-        if callable(enter):
-            try:
-                entered = await enter()
-            except BaseException:
-                self._release_held()
-                raise
-            # 借用包装/测试替身的 __aenter__ 可能返回另一个真正的 client 对象。
-            # 不能把 self._client 直接换成它：对 _BorrowedClient 来说，退出时必须
-            # 走外层上下文的 __aexit__（aclose 语义是归还而非真关），而请求方法
-            # 可以绑定到进入后的对象。两者分开记录。
-            self._ctx_owner = ctx
-            if entered is not None and entered is not ctx:
-                self._entered_client = entered
-        return self
+        return getattr(self._request_client, name)
 
     @property
     def _request_client(self):
-        return getattr(self, '_entered_client', None) or self._client
+        return self._entered_client if self._entered_client is not None else self._client
 
-    def _release_held(self) -> None:
-        held = getattr(self, '_held_cm', None)
-        if held is not None:
-            self._held_cm = None
-            limiter.release(held)
+    async def __aenter__(self):
+        # 客户端可能发送多次请求或同时打开几个流。每次发送单独排队，不能共用
+        # 一个上下文名额。尤其不要在尚未进入客户端的情况下排队丢失池借用。
+        enter = getattr(self._client, '__aenter__', None)
+        if callable(enter):
+            try:
+                self._entered_client = await enter()
+            except BaseException:
+                await _close_client(self._client)
+                raise
+        return self
+
+    async def _close_streams(self) -> None:
+        for response in tuple(self._streams):
+            try:
+                await response.aclose()
+            except Exception:  # noqa: BLE001 —— 继续归还其它请求
+                pass
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         try:
-            owner = getattr(self, '_ctx_owner', None) or self._client
-            exit_ = getattr(owner, '__aexit__', None)
-            if callable(exit_):
-                try:
-                    return bool(await exit_(exc_type, exc, tb))
-                except Exception:  # noqa: BLE001
-                    return False
-            return False
+            await self._close_streams()
         finally:
-            self._release_held()
-            if getattr(self, '_failover_client', None) is not None:
-                try:
-                    close = getattr(self._failover_client, 'aclose', None)
-                    if callable(close):
-                        await close()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._failover_client = None
+            # _BorrowedClient 的 __aenter__ 返回共享的原始客户端。只能退出借用包装。
             self._entered_client = None
+            exit_ = getattr(self._client, '__aexit__', None)
+            if callable(exit_):
+                await exit_(exc_type, exc, tb)
+            else:
+                await _close_client(self._client)
+        return False
 
     async def aclose(self) -> None:
         try:
-            close = getattr(self._client, 'aclose', None)
-            if callable(close):
-                await close()
+            await self._close_streams()
         finally:
-            self._release_held()
-            cb = self._release_cb
-            self._release_cb = None
-            if cb is not None:
-                try:
-                    result = cb()
-                    if asyncio.iscoroutine(result):
-                        await result
-                except Exception:  # noqa: BLE001
-                    pass
-
-    async def _release_cm(self) -> None:
-        cb = self._release_cb
-        self._release_cb = None
-        if cb is not None:
-            result = cb()
-            if asyncio.iscoroutine(result):
-                await result
+            await _close_client(self._client)
 
     async def _send(self, method: str, *args, stream: bool = False, **kwargs):
         return await attempt_request(self, method, *args, stream=stream, **kwargs)
@@ -605,6 +544,15 @@ class BoundClient:
 
     async def delete(self, *args, **kwargs):
         return await self._send('delete', *args, **kwargs)
+
+    async def head(self, *args, **kwargs):
+        return await self._send('head', *args, **kwargs)
+
+    async def patch(self, *args, **kwargs):
+        return await self._send('patch', *args, **kwargs)
+
+    async def options(self, *args, **kwargs):
+        return await self._send('options', *args, **kwargs)
 
     async def request(self, method: str, *args, **kwargs):
         return await self._send('request', method, *args, **kwargs)
@@ -643,7 +591,7 @@ class BoundClient:
 
 
 def wrap_client(client, decision: RouteDecision, *, auth: dict | None = None,
-                uid: str = '', klass: str = 'account',
+                uid: str = '', klass: str = '',
                 timeout=None, connect=None, lane: str = '') -> BoundClient:
     if isinstance(client, BoundClient):
         return client
@@ -677,219 +625,163 @@ def open_client(auth: dict, klass: str, *, timeout, connect, lane: str = '') -> 
                        uid=uid, klass=kind, timeout=timeout, connect=connect, lane=lane)
 
 
-class ProxiedResponse:
-    """包装流式响应：关闭/读完后归还其绑定的（可能已故障切换的）客户端。"""
+async def _close_client(client) -> None:
+    close = getattr(client, 'aclose', None)
+    if callable(close):
+        try:
+            result = close()
+            if isawaitable(result):
+                await result
+        except Exception:  # noqa: BLE001 —— 清理错误不能覆盖原始异常
+            pass
 
-    def __init__(self, resp, bound: 'BoundClient', release=None) -> None:
+
+class ProxiedResponse:
+    """流、所用线路和名额一一对应，直到读完、关闭或取消。"""
+
+    def __init__(self, resp, bound: BoundClient, *, route: str, latency_ms: int,
+                 state: dict, stream_ctx, alternate) -> None:
         self._resp = resp
         self._bound = bound
-        self._release = release
-        self._closed = False
-        self._failed = False
+        self._route = route
+        self._latency_ms = latency_ms
+        self._state = state
+        self._stream_ctx = stream_ctx
+        self._alternate = alternate
+        bound._streams.add(self)
 
     def __getattr__(self, name: str):
         return getattr(self._resp, name)
 
-    def _mark_failure(self, exc: BaseException) -> None:
-        self._failed = True
-        if _is_transport_error(exc):
-            note_failure(self._bound.egress_route, type(exc).__name__)
-
-    async def _finish(self) -> None:
-        if self._closed:
+    async def _finish(self, error: BaseException | None = None) -> None:
+        if self._state is None:
             return
-        self._closed = True
+        state, self._state = self._state, None
+        self._bound._streams.discard(self)
         try:
-            ctx = getattr(self._resp, '_wb_stream_ctx', None)
-            if ctx is not None:
-                await ctx.__aexit__(None, None, None)
+            if error is None:
+                note_success(self._route, self._latency_ms)
+            elif _is_transport_error(error):
+                note_failure(self._route, type(error).__name__)
+            if self._stream_ctx is not None:
+                await self._stream_ctx.__aexit__(None, None, None)
             else:
                 await self._resp.aclose()
         finally:
-            if not self._failed:
-                info = getattr(self._bound, '_stream_success', None)
-                if info is not None:
-                    note_success(info[0], info[1])
-            self._bound._stream_success = None
-            try:
-                if self._release is not None:
-                    result = self._release()
-                    if asyncio.iscoroutine(result):
-                        await result
-                else:
-                    await self._bound._release_cm()  # noqa: SLF001 —— 同模块内部
-            except Exception:  # noqa: BLE001
-                pass
+            limiter.release(state)
+            await _close_client(self._alternate)
 
-    async def aiter_bytes(self):
+    async def _iterate(self, method: str, *args, **kwargs):
         try:
-            async for chunk in self._resp.aiter_bytes():
+            async for chunk in getattr(self._resp, method)(*args, **kwargs):
                 yield chunk
-        except BaseException as exc:  # noqa: BLE001
-            self._mark_failure(exc)
+        except BaseException as exc:
+            await self._finish(exc)
             raise
-        finally:
+        else:
             await self._finish()
+
+    def aiter_bytes(self, *args, **kwargs):
+        return self._iterate('aiter_bytes', *args, **kwargs)
+
+    def aiter_raw(self, *args, **kwargs):
+        return self._iterate('aiter_raw', *args, **kwargs)
+
+    def aiter_text(self, *args, **kwargs):
+        return self._iterate('aiter_text', *args, **kwargs)
+
+    def aiter_lines(self):
+        return self._iterate('aiter_lines')
 
     async def aread(self) -> bytes:
         try:
-            return await self._resp.aread()
-        except BaseException as exc:  # noqa: BLE001
-            self._mark_failure(exc)
+            data = await self._resp.aread()
+        except BaseException as exc:
+            await self._finish(exc)
             raise
-        finally:
-            await self._finish()
+        await self._finish()
+        return data
 
     async def aclose(self) -> None:
         await self._finish()
 
 
-async def attempt_request(bound: 'BoundClient', method: str, *args,
+async def _invoke(client, method: str, args, kwargs, stream: bool):
+    if method == 'stream':
+        ctx = client.stream(*args, **kwargs)
+        if isawaitable(ctx):
+            ctx = await ctx
+        return await ctx.__aenter__(), ctx
+    if method == 'send':
+        kwargs = {**kwargs, 'stream': stream}
+    return await getattr(client, method)(*args, **kwargs), None
+
+
+async def attempt_request(bound: BoundClient, method: str, *args,
                           stream: bool = False, **kwargs):
-    """发一次请求；传输失败时按 failover 策略切换出口重试一次。
+    """逐请求限流。只有确认尚未发出业务请求的建连故障可以切换一次。
 
-    资源语义：
-      · 在 `async with bound` 内调用时，名额由上下文统一持有/释放（此处不重复获取）；
-      · 脱离上下文直接调用（`client = await _open_account_client(...); client.post(...)`）
-        时，本函数自行获取名额：非流式在响应返回后释放；流式在响应读完/关闭时释放；
-      · 任务被取消（CancelledError 等 BaseException）也先释放再抛出，避免名额泄漏；
-      · 故障切换前先释放旧出口名额，获得替代出口后重新获取替代出口名额。
+    备用客户端仅属于本次请求，不能改变其它请求的绑定或提前关掉仍在读取的流。
+    等待名额后再次校验调用方提供的账号限制，拒绝和取消均不触发故障切换。
     """
-    route = bound.decision.route
-    started = time.monotonic()
-    ctx_held = getattr(bound, '_held_cm', None)
-    owns_cm = ctx_held is None
-    held_cm = ctx_held
-
-    async def _acquire(for_route: str) -> dict:
-        return await limiter.acquire(
-            route=for_route, account_id=bound.egress_uid, klass=bound.egress_kind)
-
-    if owns_cm:
-        held_cm = await _acquire(route)
-    released = {'done': False}
-
-    def _release() -> None:
-        if not released['done']:
-            released['done'] = True
-            if held_cm is not None:
-                limiter.release(held_cm)
-
-    async def _invoke(client):
-        kw = dict(kwargs)
-        if method == 'send':
-            kw['stream'] = stream
-        if method == 'stream':
-            # `stream()` 在 httpx 是同步返回的异步上下文管理器；测试替身有时
-            # 写成 async def（返回协程），两种都要兼容。
-            ctx = client.stream(*args, **kw)
-            if hasattr(ctx, '__await__'):
-                ctx = await ctx
-            resp = await ctx.__aenter__()
+    decision = bound.decision
+    for retry in (False, True):
+        route = decision.route
+        state = await limiter.acquire(route=route, account_id=bound.egress_uid,
+                                      klass=bound.egress_kind)
+        alternate = None
+        try:
+            if bound.before_request is not None:
+                check = bound.before_request()
+                if isawaitable(check):
+                    await check
+            if retry:
+                # 不能在等待名额期间沿用已被撤销的直连或换线授权。
+                if failover_mode(bound.egress_kind) != decision.failover:
+                    raise EgressError('出口故障切换策略已变更，请重试')
+                alternate = _base_http_client(decision, timeout=bound._timeout,
+                                              connect=bound._connect, lane=bound._lane)
+            client = alternate if retry else bound._request_client
+            bound.egress_route = route
+            started = time.monotonic()
             try:
-                resp._wb_stream_ctx = ctx  # type: ignore[attr-defined]
-            except Exception:  # noqa: BLE001
-                pass
-            return resp
-        return await getattr(client, method)(*args, **kw)
-
-    def _prepare(_resp):
-        if stream:
-            if owns_cm:
-                bound._release_cb = _release
-            return ProxiedResponse(_resp, bound, release=_release if owns_cm else None)
-        if owns_cm:
-            _release()
-        return _resp
-
-    try:
-        resp = await _invoke(bound._request_client)
-    except BaseException as exc:  # noqa: BLE001
-        # 上下文（async with bound）持有的名额由其 __aexit__ 统一释放；只有
-        # 本函数自己获取的名额才在异常路径立刻归还，避免提前释放后上下文内
-        # 仍有并发请求在跑。
-        if owns_cm:
-            _release()
-        if isinstance(exc, asyncio.CancelledError):
-            raise
-        transport = _is_transport_error(exc)
-        if transport:
-            note_failure(route, type(exc).__name__)
-        if transport and bound.egress_failover != 'fail_closed' and bound.decision.route:
-            alt = alternate_route(bound._auth, bound.egress_kind, bound.decision.route)
-            if alt is not None and alt.route != bound.decision.route:
-                logger.warning('出口 %s 传输失败（%s），按 failover=%s 切换到 %s',
-                               bound.decision.route, type(exc).__name__,
-                               bound.egress_failover, alt.route)
-                # 只关闭/归还本包装拥有的上下文对象；对 _BorrowedClient 来说
-                # aclose 是「归还借用」，绝不能对 _entered_client 调 aclose，
-                # 那是连接池共享的 httpx.AsyncClient，关掉会打断所有并发请求。
-                # 若当前处于 async with bound（_ctx_owner 非空），旧 owner 的退出
-                # 由 __aexit__ 统一负责；这里不能先 aclose 再让 __aexit__ 二次归还
-                # （借用引用计数会被多减一次）。无上下文时才在此归还旧 owner。
-                old_owner = bound._client
-                new_client = _base_http_client(alt, timeout=bound._timeout,
-                                                  connect=bound._connect,
-                                                  lane=bound._lane)
-                bound._client = new_client
-                bound._entered_client = None
-                bound._failover_client = new_client
-                bound.decision = alt
-                bound.egress_route = alt.route
-                bound.egress_failover = alt.failover
-                if getattr(bound, '_ctx_owner', None) is None:
-                    try:
-                        close = getattr(old_owner, 'aclose', None)
-                        if callable(close):
-                            await close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                if ctx_held is None:
-                    held_cm = await _acquire(alt.route)
-                    released['done'] = False
-                else:
-                    # 上下文持有的是原路由名额；切换路由后释放旧名额并按新路由获取。
-                    # 先清空 bound._held_cm 再等待：等待若被取消，__aexit__ 不会重复释放。
-                    limiter.release(held_cm)
-                    bound._held_cm = None
-                    held_cm = await _acquire(alt.route)
-                    bound._held_cm = held_cm
-                    released['done'] = True
-                try:
-                    resp = await _invoke(bound._request_client)
-                except BaseException as exc2:  # noqa: BLE001
-                    if owns_cm:
-                        _release()
-                    if isinstance(exc2, asyncio.CancelledError):
-                        raise
-                    if _is_transport_error(exc2):
-                        note_failure(alt.route, type(exc2).__name__)
+                resp, ctx = await _invoke(client, method, args, kwargs, stream)
+            except Exception as exc:
+                transport = _is_transport_error(exc)
+                if transport:
+                    note_failure(route, type(exc).__name__)
+                if (not retry and _can_failover(exc)
+                        and decision.failover != 'fail_closed'
+                        and failover_mode(bound.egress_kind) == decision.failover
+                        and not kwargs.get('follow_redirects')):
+                    alt = alternate_route(bound._auth, bound.egress_kind, route)
+                    if alt is not None and alt.route != route and alt.failover == decision.failover:
+                        logger.warning('出口 %s 建连失败（%s），按 failover=%s 切换到 %s',
+                                       route, type(exc).__name__, decision.failover, alt.route)
+                        decision = alt
+                        continue
+                if retry and transport:
                     raise EgressError(
-                        f'出口 {alt.route} 故障切换后仍失败（{type(exc2).__name__}），'
-                        f'未回退直连；请检查代理或配置 failover') from exc2
-                if stream:
-                    bound._stream_success = (alt.route,
-                                             int((time.monotonic() - started) * 1000))
-                else:
-                    note_success(alt.route, int((time.monotonic() - started) * 1000))
-                return _prepare(resp)
-        # 只有该线路确实因失败次数进入冷却时，fail_closed 才用明确错误拦截；
-        # 单次瞬时抖动保留原始传输异常类型（gateway 的 account_expected、
-        # 登录错误提示等都按 httpx 异常类型判定）。
-        if transport and _is_health_tracked(route) \
-                and bound.egress_failover == 'fail_closed' and is_cooling(route):
-            raise EgressError(
-                f'出口 {route} 连续失败已进入冷却（{type(exc).__name__}），账号类流量默认 '
-                f'fail-closed，不静默直连泄漏出口；请检查代理或显式配置 failover=pool/direct') from exc
-        raise
-    if stream:
-        # 流式请求：等响应真正读完/关闭后再记成功（中途中继断开由 ProxiedResponse
-        # 记失败）；收到响应头仅说明线路可达。
-        success_ms = int((time.monotonic() - started) * 1000)
-        bound._stream_success = (route, success_ms)
-    else:
-        note_success(route, int((time.monotonic() - started) * 1000))
-    return _prepare(resp)
+                        f'出口 {route} 故障切换后仍失败（{type(exc).__name__}），'
+                        '已停止重试，请检查代理配置') from exc
+                if transport and decision.failover == 'fail_closed' and is_cooling(route):
+                    raise EgressError(
+                        f'出口 {route} 连续失败已进入冷却（{type(exc).__name__}），'
+                        'fail-closed，已停止重试，请检查代理配置') from exc
+                raise
+            latency_ms = int((time.monotonic() - started) * 1000)
+            if stream:
+                wrapped = ProxiedResponse(resp, bound, route=route, latency_ms=latency_ms,
+                                          state=state, stream_ctx=ctx, alternate=alternate)
+                state = None  # 由流式响应统一归还名额和备用客户端
+                return wrapped
+            note_success(route, latency_ms)
+            return resp
+        finally:
+            if state is not None:
+                limiter.release(state)
+                await _close_client(alternate)
+
 
 def upstream_hop_client(upstream: dict | None, *, timeout, connect, klass: str = 'inference'):
     """管理端 → 上游转发用的客户端：按流量类别决定是否强制直连/走全局代理。
@@ -1035,7 +927,7 @@ class ExitLimiter:
                 sem = self._sem('account', account_id, account_limit)
                 await sem.acquire()
                 state['acquired'].append(sem)
-            if exit_limit > 0 and route and not _is_direct_route(route):
+            if exit_limit > 0 and route:
                 sem = self._sem('exit', route, exit_limit)
                 await sem.acquire()
                 state['acquired'].append(sem)

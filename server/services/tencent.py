@@ -52,11 +52,6 @@ from .creditreserve import load_account_json, sync_credential_aliases, validate_
 from .errtext import err_text
 from .filelock import account_mutation_lock, file_lock
 
-# 出口路由（流量分类）：True = 所有账号类流量经 services.egress 选路。保留开关图便于
-# 紧急回退或只测旧调用形状（见 _account_http_client）。
-_EGRESS_ACCOUNT_CLIENT = True
-
-
 class AccountExistsError(ValueError):
     """Raised when an import attempts to replace an existing account without consent."""
 
@@ -225,23 +220,15 @@ async def _risk_checked_client(client, auth: dict):
     try:
         paused = (accountrisk.paused_cached(uid, directory)
                   if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+        if paused:
+            raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
+        if routable_realm(auth) is None:
+            raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
     except BaseException:
-        close = getattr(client, 'aclose', None)
-        if callable(close):
-            await close()
+        # 尚未进入客户端上下文，要归还连接池借用，不让清理失败覆盖保护性拒绝。
+        from . import egress
+        await egress._close_client(client)
         raise
-    if paused:
-        # 尚未进入 `async with client`：主动关闭已借用的客户端，归还连接池
-        # 活跃计数与限流名额（长期暂停号反复探测不应让客户端池永远无法淘汰）。
-        close = getattr(client, 'aclose', None)
-        if callable(close):
-            await close()
-        raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
-    if routable_realm(auth) is None:
-        close = getattr(client, 'aclose', None)
-        if callable(close):
-            await close()
-        raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
     async with client as active:
         yield active
 
@@ -260,20 +247,21 @@ def _account_http_client(auth: dict, *, lane: str = ''):
     """
     if routable_realm(auth) is None:
         raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
-    from . import egress
-    # 兼容既有测试：直接用 `account_proxy` 的桩（部分测试只 patch 这一个函数）。
-    use_egress = _EGRESS_ACCOUNT_CLIENT is True
-    if not use_egress:
-        proxy = config.account_proxy(auth)
-        extra = {'lane': lane} if lane else {}
-        if proxy is None:
-            client = config.http_client(config.TENCENT_TIMEOUT, connect=5, **extra)
-        else:
-            client = config.http_client(config.TENCENT_TIMEOUT, connect=5, proxy=proxy, **extra)
-    else:
-        client = egress.open_client(
-            auth if isinstance(auth, dict) else {}, 'account',
-            timeout=config.TENCENT_TIMEOUT, connect=5, lane=lane)
+    from . import accountrisk, egress
+    client = egress.open_client(auth, 'account', timeout=config.TENCENT_TIMEOUT,
+                                connect=5, lane=lane)
+
+    def check_before_send() -> None:
+        # 在限流排队或切换出口期间，原账号可能已暂停、改绑、换号或停用地区。
+        if routable_realm(auth) is None:
+            raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
+        if '_risk_auth_dir' in auth and accountrisk.paused_cached(
+                str(auth.get('uid') or ''), auth['_risk_auth_dir']):
+            raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
+        if problem := _refresh_source_problem(auth):
+            raise RuntimeError(f'{problem}，未发送刷新请求')
+
+    client.before_request = check_before_send
     return _risk_checked_client(client, auth) if '_risk_auth_dir' in auth else client
 
 
@@ -436,6 +424,7 @@ async def start_login(realm: Realm = CN, proxy_name: str = '', *, route: dict | 
     # 重登只沿用原账号已有的线路参数，不能把其他账号或凭证带进发码状态。
     route = {k: str((route or {}).get(k) or '') for k in ('uid', 'nickname', 'proxy_session') if (route or {}).get(k)}
     route['proxy'] = proxy_name
+    route['realm'] = realm
     try:
         async with _account_http_client(route) as client:
             resp = await client.post(

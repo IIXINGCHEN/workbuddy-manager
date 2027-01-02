@@ -318,6 +318,123 @@ class BoundClientFailoverTest(_EgressBase):
         self.assertFalse(egress.is_cooling(decision.route))
 
 
+class DispatchSafetyTest(_EgressBase):
+    def test_only_pool_cooling_can_trigger_direct_fallback(self):
+        self._pool()
+        for mode in ('inherit', 'proxy'):
+            self._routing(account_mode=mode, account_failover='direct')
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, '不存在'):
+                egress.select_route({'proxy': '冷却-失效绑定'})
+
+    def test_proxy_session_cannot_replace_proxy_authority(self):
+        from urllib.parse import urlsplit
+
+        self.cfg.write_text(json.dumps({'proxies': {
+            'px': 'socks5://session_{account}:secret@proxy.example:1080'}}))
+        decision = egress.select_route({'proxy': 'px', 'proxy_session': 'x@unexpected.example/path'})
+        self.assertEqual(urlsplit(decision.proxy).hostname, 'proxy.example')
+        self.assertNotIn('secret', repr(decision))
+
+    def test_public_ipv6_is_not_an_internal_hop(self):
+        self._routing(inference_mode='proxy')
+        for host in ('2606:4700:4700::1111', '::ffff:808:808'):
+            with self.subTest(host=host), self.assertRaises(egress.EgressError):
+                egress.hop_decision(upstream={'base_url': f'https://[{host}]'})
+        self.assertTrue(config._is_internal_host('::1'))
+        self.assertTrue(config._is_internal_host('fd00::cafe'))
+
+    def test_refusals_and_possible_deliveries_never_switch_exit(self):
+        import httpx
+
+        self._routing(account_failover='direct', failure_threshold=100)
+        req = httpx.Request('POST', 'https://account.example')
+        refusal = httpx.Response(429, request=req)
+        for error in (httpx.HTTPStatusError('refused', request=req, response=refusal),
+                      httpx.ProxyError('407 Proxy Authentication Required'),
+                      httpx.ProxyError('Connection not allowed by ruleset'),
+                      httpx.ReadError('partial'), httpx.ReadTimeout('response'),
+                      httpx.WriteError('partial'), httpx.WriteTimeout('request'),
+                      httpx.RemoteProtocolError('eof'), httpx.DecodingError('bad body'),
+                      httpx.PoolTimeout('busy'), httpx.LocalProtocolError('bad header'),
+                      ConnectionResetError('reset'), TimeoutError('timeout')):
+            with self.subTest(error=type(error).__name__), mock.patch.object(config, 'http_client') as factory:
+                client = mock.Mock(post=mock.AsyncMock(side_effect=error))
+                bound = egress.BoundClient(client, egress.select_route({'proxy': 'px-a'}))
+                with self.assertRaises(type(error)):
+                    asyncio.run(bound.post(str(req.url)))
+                factory.assert_not_called()
+                client.post.assert_awaited_once()
+
+    def test_request_guard_is_rechecked_after_wait_and_before_failover(self):
+        import httpx
+
+        self._routing(account_failover='direct', account_concurrency=1, exit_concurrency=1)
+        client = mock.Mock(post=mock.AsyncMock(side_effect=httpx.ConnectError('offline')))
+        bound = egress.BoundClient(client, egress.select_route({'proxy': 'px-a'}), uid='u')
+        bound.before_request = mock.AsyncMock(side_effect=[None, PermissionError('paused')])
+
+        async def run():
+            with mock.patch.object(config, 'http_client') as factory:
+                with self.assertRaisesRegex(PermissionError, 'paused'):
+                    await bound.post('https://account.example')
+                factory.assert_not_called()
+            client.post.assert_awaited_once()
+            self.assertEqual(bound.before_request.await_count, 2)
+            for route in ('px-a', 'direct'):
+                async with egress.limiter.guard(route=route, account_id='u'):
+                    pass
+        asyncio.run(asyncio.wait_for(run(), 1))
+
+    def test_multiple_requests_in_context_each_hold_own_stream_slot(self):
+        self._routing(account_concurrency=2, exit_concurrency=2, exit_rate_per_min=6)
+        client = mock.Mock(send=mock.AsyncMock(side_effect=lambda *a, **kw: BoundClientFailoverTest._Resp()))
+        bound = egress.BoundClient(client, egress.select_route({'proxy': 'px-a'}), uid='u')
+
+        async def run():
+            async with bound:
+                first = await bound.send(object(), stream=True)
+                second = await bound.send(object(), stream=True)
+                third = asyncio.create_task(bound.send(object(), stream=True))
+                await asyncio.sleep(0)
+                self.assertEqual(client.send.await_count, 2)
+                await first.aread()
+                await first.aclose()
+                last = await third
+                self.assertFalse(second.closed or last.closed)
+            self.assertTrue(second.closed and last.closed)
+            self.assertEqual(len(egress.limiter._times['px-a']), 3)
+            async with egress.limiter.guard(route='px-a', account_id='u'):
+                async with egress.limiter.guard(route='px-a', account_id='u'):
+                    pass
+        asyncio.run(asyncio.wait_for(run(), 1))
+
+    def test_cancelled_wait_returns_borrowed_client_and_keeps_existing_user(self):
+        self._routing(exit_concurrency=1)
+
+        async def run():
+            key = ('test-cancellation',)
+            client = mock.Mock(post=mock.AsyncMock())
+            owner = config._BorrowedClient(client, key)
+            config._CLIENT_ACTIVE[key] = 2
+            self.addCleanup(config._CLIENT_ACTIVE.pop, key, None)
+
+            async def send():
+                async with egress.BoundClient(owner, egress.select_route({'proxy': 'px-a'})) as active:
+                    await active.post('https://account.example')
+
+            async with egress.limiter.guard(route='px-a'):
+                task = asyncio.create_task(send())
+                await asyncio.sleep(0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertEqual(config._CLIENT_ACTIVE[key], 1)
+                client.post.assert_not_awaited()
+            async with egress.limiter.guard(route='px-a'):
+                pass
+        asyncio.run(asyncio.wait_for(run(), 1))
+
+
 class EnvRoutingConfigTest(_EgressBase):
     def test_env_defaults_apply_when_db_unset(self) -> None:
         db.set_setting('proxy_routing', {})

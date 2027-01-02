@@ -1089,10 +1089,9 @@ async def probe_url(proxy: str, *, timeout: float = 8.0,
             return {'ok': False, 'ms': ms, 'error': '检测接口没有返回有效的出口 IP'}
         return probe
     except Exception as exc:
-        from . import egress
-        detail = egress._safe_error(f'{type(exc).__name__}: {exc}')  # noqa: SLF001
+        # 代理和探测目标都可能把口令、请求头或令牌拼进异常，不能回显异常文本。
         result = {'ok': False, 'ms': int((time.monotonic() - started) * 1000),
-                  'error': detail}
+                  'error': type(exc).__name__}
         hint = _proxy_error_hint(exc)
         if hint:
             result['hint'] = hint

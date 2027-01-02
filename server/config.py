@@ -9,7 +9,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent  # 仓库根目录
 
@@ -821,7 +821,8 @@ def route_session_name(auth: dict) -> str:
 
 def render_route_url(template: str, session: str) -> str:
     """把 `{account}` 换成会话名；没有占位符就原样返回（= 这条线路人人都一样）。"""
-    return template.replace(SESSION_PLACEHOLDER, session)
+    # 会话名来自账号文件，只能作为用户名的一部分，不能改变代理主机或端口。
+    return template.replace(SESSION_PLACEHOLDER, quote(session, safe=''))
 
 
 def _render_for(auth: dict, url: str) -> str:
@@ -834,6 +835,10 @@ def _render_for(auth: dict, url: str) -> str:
 # 上游对它的语义是「绕过进程级环境代理」，面板这边对应「绕过代理池与全局上游代理」。
 DIRECT_ROUTE = '__direct__'
 RESERVED_PROXY_ROUTES = frozenset({DIRECT_ROUTE, '__pool__', '.', '..'})
+
+
+class ProxyPoolCooling(ValueError):
+    """全部启用线路均处于冷却期。绑定错误绝不能触发此故障切换。"""
 
 
 def resolve_account_proxy_route(
@@ -893,7 +898,7 @@ def resolve_account_proxy_route(
         if available:
             # 池已启用且有线路，但全部处于冷却：明确报错让上层走 failover 策略，
             # 而不是悄悄落到全局代理/直连。
-            raise ValueError('代理池中的线路全部处于冷却期')
+            raise ProxyPoolCooling('代理池中的线路全部处于冷却期')
 
     global_proxy = global_http_proxy()
     if global_proxy:
@@ -1026,13 +1031,13 @@ def _is_internal_host(host: str | None) -> bool:
         return False
     if h in ('localhost', 'host.docker.internal', 'host.containers.internal'):
         return True
-    if h.endswith(_INTERNAL_SUFFIXES) or '.' not in h:
-        # 单标签 = 内网 DNS（容器服务名、`myhost` 之类）。公网目标必然带点。
-        return True
     try:
         addr = ipaddress.ip_address(h)
     except ValueError:
-        return False
+        # 先解析 IP。公网 IPv6 地址通常不带点，不能按内网单标签主机名处理。
+        return h.endswith(_INTERNAL_SUFFIXES) or ('.' not in h and ':' not in h)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     return bool(addr.is_private or addr.is_loopback or addr.is_link_local
                 or addr.is_reserved or addr.is_unspecified)
 
