@@ -1131,7 +1131,7 @@ def _status_accounts(data: dict) -> dict:
         # 旧上游只提供运行中的配置和计数。能读到设置不代表可以判断账号是否入池。
         fields = ('single_account', 'active_accounts', 'prompt_reload', 'prompt_reload_error',
                   'total', 'healthy', 'disabled', 'cooling', 'in_flight_full', 'realm_totals',
-                  'sticky_sessions', 'redis_mode')
+                  'sticky_sessions', 'redis_mode', 'inference_direct')
         return {**{k: data[k] for k in fields if k in data}, 'connected': True, 'status_error': 'incomplete'}
     rows = data.get('accounts')
     if not isinstance(rows, list):
@@ -1178,6 +1178,7 @@ async def get_status(*, base_url: str | None = None, api_key: str | None = None)
 
     # 连接超时短一些：上游未运行时快速失败，避免拖慢管理端页面
     base = (base_url or config.WB2API_BASE).rstrip('/')
+    stamp = config._inference_config_stamp() if base_url is None else None
     try:
         async with config.http_client(10, connect=3, lane='upstream-status') as client:
             resp = await client.get(f'{base}/status', headers=_auth_headers(api_key))
@@ -1204,13 +1205,13 @@ async def get_status(*, base_url: str | None = None, api_key: str | None = None)
             del data['active_accounts']
         else:
             data['active_accounts'] = active
-    # 只缓存默认上游（base_url 未指定）的运行期值；指定分组/异址实例的
-    # inference_direct 不能污染本地分组池的全局开关缓存。
-    if base_url is None and isinstance(data.get('inference_direct'), bool):
-        setter = getattr(config, 'set_runtime_inference_direct', None)
-        if callable(setter):
-            setter(data['inference_direct'])
-    return _status_accounts(data)
+    if not isinstance(data.get('inference_direct'), bool):
+        data.pop('inference_direct', None)
+    status = _status_accounts(data)
+    # 仅信任已通过校验的默认上游状态，不能让其它分组或无效响应切换本地出口。
+    if base_url is None and stamp == config._inference_config_stamp():
+        config.set_runtime_inference_direct(status.get('inference_direct'))
+    return status
 
 
 def _admin_route_missing(resp: object) -> bool:
@@ -3087,6 +3088,18 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
     if not isinstance(cfg, dict):
         raise ValueError('上游配置文件不是合法的 JSON 对象，已取消保存')
 
+    upstream = patch.get('upstream')
+    update_direct = isinstance(upstream, dict) and 'inference_direct' in upstream
+    if update_direct:
+        stored = cfg.get('upstream', {})
+        if not isinstance(stored, dict):
+            raise ValueError('upstream 必须是 JSON 对象')
+        if ((isinstance(cfg, _DuplicateKeys) and 'upstream' in cfg.duplicates)
+                or (isinstance(stored, _DuplicateKeys) and 'inference_direct' in stored.duplicates)
+                or any(k != 'upstream' and k.casefold() == 'upstream' for k in cfg)
+                or any(k != 'inference_direct' and k.casefold() == 'inference_direct' for k in stored)):
+            raise ValueError('上游配置中存在重复或大小写不一致的 upstream.inference_direct，请先核对')
+
     if _duplicate_prompt_keys(cfg):
         raise ValueError('上游提示词配置存在重复键，请先检查配置文件，已取消保存')
     if any(k != 'prompt' and k.casefold() == 'prompt' for k in patch):
@@ -3225,6 +3238,10 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
         actual = result.get('pool', {}).get('active_account_limit')
         if not _valid_active_count(actual) or actual != pool['active_account_limit']:
             raise UpstreamConfigConflict('未能确认本次固定接单人数已保存，请刷新页面后重新核对')
+    if update_direct:
+        if result.get('upstream', {}).get('inference_direct') is not upstream['inference_direct']:
+            raise UpstreamConfigConflict('未能确认本次聊天代理设置已保存，请刷新页面后重新核对')
+        config.set_runtime_inference_direct(upstream['inference_direct'])
     if watched and previous == _settings_except_watched(cfg):
         result['_watched_only'] = True
     return result

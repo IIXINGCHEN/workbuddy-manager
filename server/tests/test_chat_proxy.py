@@ -21,6 +21,76 @@ class _FakeAtomic:
 
 
 class ChatProxyStateTest(unittest.TestCase):
+    def setUp(self):
+        chatproxy.clear_pending()
+        config.set_runtime_inference_direct(None)
+        self.addCleanup(chatproxy.clear_pending)
+        self.addCleanup(config.set_runtime_inference_direct, None)
+        self.enterContext(mock.patch.dict('os.environ', {'WB2A_INFERENCE_DIRECT': ''}))
+        self.enterContext(mock.patch.object(config, 'proxy_routing_config', return_value=config.DEFAULT_ROUTING))
+
+    def test_runtime_observation_cannot_outlive_config_replacement_or_failed_probe(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.json'
+            path.write_text('{"upstream":{"inference_direct":true}}', encoding='utf-8')
+            with mock.patch.object(config, 'UPSTREAM_CONFIG', path):
+                config.set_runtime_inference_direct(True)
+                path.write_text('{"upstream":{"inference_direct":false}}', encoding='utf-8')
+                self.assertFalse(config.upstream_inference_direct())
+                config.set_runtime_inference_direct(True)
+                self.assertTrue(config.upstream_inference_direct())
+                with mock.patch.object(wb2api, 'get_status', return_value={'connected': False}):
+                    state = asyncio.run(chatproxy.read_effective_state())
+                self.assertEqual(state['effective_source'], 'config')
+                self.assertEqual(state['local_inference_mode'], 'inherit')
+                self.assertFalse(config.upstream_inference_direct())
+                config.set_runtime_inference_direct(True)
+                with mock.patch.object(config, '_RUNTIME_INFERENCE_UNTIL', 0.0):
+                    self.assertFalse(config.upstream_inference_direct())
+
+    def test_superseded_pending_setting_does_not_hide_new_target(self):
+        chatproxy.note_saved_state({'pending_reload': True, 'config_inference_direct': True})
+        newer = chatproxy._state_from_config({'upstream': {'inference_direct': False}})
+        state = chatproxy.display_state(newer)
+        self.assertFalse(state.get('pending_reload'))
+        self.assertTrue(state['chat_uses_socks'])
+        self.assertFalse(state['config_inference_direct'])
+
+    def test_late_status_cannot_overwrite_new_config_generation(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.json'
+            path.write_text('{"upstream":{"inference_direct":true}}', encoding='utf-8')
+
+            async def old_status():
+                path.write_text('{"upstream":{"inference_direct":false}}', encoding='utf-8')
+                return {'connected': True, 'inference_direct': True}
+
+            with mock.patch.object(config, 'UPSTREAM_CONFIG', path), \
+                    mock.patch.object(wb2api, 'get_status', old_status):
+                state = asyncio.run(chatproxy.read_effective_state())
+                self.assertTrue(state['chat_uses_socks'])
+                self.assertEqual(state['local_inference_mode'], 'inherit')
+                self.assertFalse(config.upstream_inference_direct())
+
+    def test_invalid_or_conflicting_upstream_sections_are_never_rewritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.json'
+            with mock.patch.object(config, 'UPSTREAM_CONFIG', path):
+                for content in ('{"upstream":[]}', '{"upstream":null}',
+                                '{"upstream":{},"upstream":{"inference_direct":true}}',
+                                '{"Upstream":{"inference_direct":true}}',
+                                '{"upstream":{"inference_direct":true,"inference_direct":false}}',
+                                '{"upstream":{"INFERENCE_DIRECT":true}}'):
+                    with self.subTest(content=content):
+                        path.write_text(content, encoding='utf-8')
+                        with self.assertRaises(ValueError):
+                            chatproxy.save_state(True)
+                        self.assertEqual(path.read_text(encoding='utf-8'), content)
+
     def test_upstream_inference_direct_env_runtime_config_precedence(self):
         config.set_runtime_inference_direct(None)
         self.addCleanup(config.set_runtime_inference_direct, None)
@@ -227,8 +297,16 @@ class ChatProxyStateTest(unittest.TestCase):
             asyncio.run(wb2api.get_status(base_url='https://group-b.example'))
         self.assertIsNone(cfg._RUNTIME_INFERENCE_DIRECT)
         with mock.patch.object(cfg, 'http_client', return_value=_Client()):
-            asyncio.run(wb2api.get_status())
+            status = asyncio.run(wb2api.get_status())
+        self.assertTrue(status['inference_direct'])
         self.assertIs(cfg._RUNTIME_INFERENCE_DIRECT, True)
+        for response in ({'inference_direct': True, 'accounts': 'bad'},
+                         {'inference_direct': 'true', 'accounts': []}):
+            with mock.patch.object(cfg, 'http_client', return_value=_Client()), \
+                    mock.patch.object(_Resp, 'json', return_value=response):
+                status = asyncio.run(wb2api.get_status())
+            self.assertNotIn('inference_direct', status)
+            self.assertIsNone(cfg._RUNTIME_INFERENCE_DIRECT)
 
     def test_effective_state_uses_upstream_status_over_config(self):
         import asyncio
@@ -340,6 +418,13 @@ class ChatProxyFailureTest(unittest.TestCase):
 
 class ChatProxyApiTest(unittest.TestCase):
     def setUp(self):
+        chatproxy.clear_pending()
+        self.addCleanup(chatproxy.clear_pending)
+        config.set_runtime_inference_direct(None)
+        self.addCleanup(config.set_runtime_inference_direct, None)
+        self.enterContext(mock.patch.dict('os.environ', {'WB2A_INFERENCE_DIRECT': ''}))
+        self.enterContext(mock.patch.object(config, 'proxy_routing_config', return_value=config.DEFAULT_ROUTING))
+        self.enterContext(mock.patch.object(wb2api, 'get_status', return_value={'connected': False}))
         try:
             from fastapi import FastAPI
             from fastapi.testclient import TestClient
@@ -380,6 +465,7 @@ class ChatProxyApiTest(unittest.TestCase):
             self.assertTrue(initial['available'])
             self.assertFalse(initial['inference_direct'])
             self.assertTrue(initial['chat_uses_socks'])
+            self.assertEqual(initial['local_inference_mode'], 'inherit')
 
             bad = self.client.put('/api/settings/chat-proxy', json={'chat_uses_socks': 'yes'})
             self.assertEqual(bad.status_code, 400)
@@ -388,6 +474,8 @@ class ChatProxyApiTest(unittest.TestCase):
             off = self.client.put('/api/settings/chat-proxy', json={'chat_uses_socks': False})
             self.assertEqual(off.status_code, 200, off.text)
             self.assertFalse(off.json()['chat_uses_socks'])
+            self.assertTrue(off.json()['pending_reload'])
+            self.assertEqual(off.json()['local_inference_mode'], 'direct')
             self.assertTrue(off.json()['inference_direct'])
             self.assertIs(json.loads(self.cfg.read_text())['upstream']['inference_direct'], True)
             self.assertIn('proxies', json.loads(self.cfg.read_text()))
@@ -398,17 +486,28 @@ class ChatProxyApiTest(unittest.TestCase):
             self.assertEqual(reload_mock.await_count, 2)
             self.assertIs(on['reload_scheduled'], False)
 
+    def test_local_override_is_separate_from_upstream_state(self):
+        with mock.patch.object(wb2api, 'get_status', return_value={
+                'connected': True, 'inference_direct': True}), mock.patch.object(
+                config, 'proxy_routing_config', return_value={'inference_mode': 'proxy'}):
+            state = self.client.get('/api/settings/chat-proxy').json()
+        self.assertIs(state['inference_direct'], True)
+        self.assertIs(state['config_inference_direct'], False)
+        self.assertEqual(state['local_inference_mode'], 'proxy')
+        self.assertEqual(state['effective_source'], 'upstream')
+
     def test_put_only_reports_pending_when_runtime_differs(self):
         reload_mock = mock.AsyncMock(return_value={'reload_scheduled': True})
         with mock.patch('server.routers.proxies.reload.proxy_routes_changed', new=reload_mock), \
                 mock.patch.object(wb2api, 'get_status', mock.AsyncMock(
-                    return_value={'connected': True, 'inference_direct': True})):
+                    return_value={'connected': True, 'inference_direct': False})):
             # 运行期仍为旧值（走 socks），配置刚改为直连 → pending。
             pending = self.client.put('/api/settings/chat-proxy',
                                       json={'chat_uses_socks': False}).json()
             self.assertTrue(pending.get('pending_reload'))
             self.assertIs(pending['config_inference_direct'], True)
-            self.assertFalse(pending['chat_uses_socks'])
+            self.assertFalse(pending['inference_direct'])
+            self.assertTrue(pending['chat_uses_socks'])
         with mock.patch('server.routers.proxies.reload.proxy_routes_changed', new=reload_mock), \
                 mock.patch.object(wb2api, 'get_status', mock.AsyncMock(
                     return_value={'connected': True, 'inference_direct': False})):

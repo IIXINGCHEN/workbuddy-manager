@@ -344,10 +344,24 @@ def _parse_upstream_bool(value: str) -> bool | None:
 # 使管理端本地分组池与上游实际开关保持一致。由 wb2api.get_status /
 # chatproxy._with_effective 更新，测试可用 set_runtime_inference_direct(None) 清除。
 _RUNTIME_INFERENCE_DIRECT: bool | None = None
+_RUNTIME_INFERENCE_UNTIL = 0.0
+_RUNTIME_INFERENCE_FILE: tuple | None = None
+INFERENCE_RELOAD_SECONDS = 20.0
+
+
+def _inference_config_stamp() -> tuple | None:
+    try:
+        stamp = UPSTREAM_CONFIG.stat()
+    except (OSError, AttributeError):
+        return None
+    return UPSTREAM_CONFIG, stamp.st_ino, stamp.st_mtime_ns, stamp.st_size
 
 
 def set_runtime_inference_direct(value: bool | None) -> None:
-    global _RUNTIME_INFERENCE_DIRECT
+    global _RUNTIME_INFERENCE_DIRECT, _RUNTIME_INFERENCE_UNTIL, _RUNTIME_INFERENCE_FILE
+    # 观测值只覆盖当前配置代次。没有后续状态轮询时，旧值最多保留一次重载窗口。
+    _RUNTIME_INFERENCE_FILE = _inference_config_stamp()
+    _RUNTIME_INFERENCE_UNTIL = time.monotonic() + INFERENCE_RELOAD_SECONDS
     _RUNTIME_INFERENCE_DIRECT = value if isinstance(value, bool) else None
 
 
@@ -365,7 +379,9 @@ def upstream_inference_direct() -> bool:
         parsed = _parse_upstream_bool(env)
         if parsed is not None:
             return parsed
-    if _RUNTIME_INFERENCE_DIRECT is not None:
+    if (_RUNTIME_INFERENCE_DIRECT is not None
+            and time.monotonic() < _RUNTIME_INFERENCE_UNTIL
+            and _RUNTIME_INFERENCE_FILE == _inference_config_stamp()):
         return _RUNTIME_INFERENCE_DIRECT
     try:
         cfg = json.loads(UPSTREAM_CONFIG.read_text(encoding='utf-8'))

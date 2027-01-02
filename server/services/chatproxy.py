@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import time
 
+from .. import config
+
 # 保存后热重载/重启等待窗口：期间 GET 仍返回 pending_reload（让前端保持已保存
 # 目标显示并继续轮询）；运行期追上配置则立即清除，超过窗口仍未追上则视为环境
 # 变量覆盖等持久差异（按 env override 提示）。
-_PENDING_GRACE_SECONDS = 20.0
+_PENDING_GRACE_SECONDS = config.INFERENCE_RELOAD_SECONDS
 _pending_until: float = 0.0
 _pending_config_direct: bool | None = None
 
@@ -51,7 +53,10 @@ def _apply_pending(out: dict) -> dict:
     global _pending_until, _pending_config_direct
     if _pending_until <= 0.0:
         return out
-    if time.monotonic() > _pending_until:
+    if (time.monotonic() > _pending_until
+            or (_pending_config_direct is not None
+                and out.get('config_inference_direct') is not _pending_config_direct)):
+        # 其它管理员或直接编辑文件已经修改目标，不能用旧请求覆盖新配置。
         clear_pending()
         return out
     if out.get('effective_source') != 'upstream':
@@ -105,9 +110,10 @@ def _with_effective(config_state: dict, status: object) -> dict:
     """用上游 /status 的运行期实际值覆盖读取结果（如 WB2A_INFERENCE_DIRECT 覆盖）。"""
     if not config_state.get('available'):
         return config_state
-    if not isinstance(status, dict) or status.get('connected') is False:
-        return config_state
-    eff = status.get('inference_direct')
+    eff = (status.get('inference_direct') if isinstance(status, dict)
+           and status.get('connected', True) is True else None)
+    # 探测不可用时同时清掉旧观测，使本地池和面板一起回落到文件配置。
+    config.set_runtime_inference_direct(eff)
     if not isinstance(eff, bool):
         return config_state
     out = dict(config_state)
@@ -115,12 +121,13 @@ def _with_effective(config_state: dict, status: object) -> dict:
     out['chat_uses_socks'] = not eff
     out['effective_source'] = 'upstream'
     out['config_inference_direct'] = config_state.get('config_inference_direct')
-    # 让本地分组池的 egress 开关与上游运行期实际值一致（含上游容器环境覆盖）。
-    from .. import config as app_config
-    setter = getattr(app_config, 'set_runtime_inference_direct', None)
-    if callable(setter):
-        setter(eff)
     return out
+
+
+def display_state(state: dict) -> dict:
+    """单独说明本地分组的实际模式，包括管理端环境和流量分类覆盖。"""
+    from . import egress
+    return {**_apply_pending(state), 'local_inference_mode': egress.traffic_mode('inference')}
 
 
 async def read_effective_state() -> dict:
@@ -130,12 +137,15 @@ async def read_effective_state() -> dict:
     轮询就把开关弹回旧值或误报环境变量覆盖。
     """
     from . import wb2api
+    stamp = config._inference_config_stamp()
     config_state = _state_from_config(wb2api.load_upstream_config())
     try:
         status = await wb2api.get_status()
     except Exception:  # noqa: BLE001 —— 探测失败不阻断读取，明确标 config 来源
         status = None
-    return _apply_pending(_with_effective(config_state, status))
+    if stamp != config._inference_config_stamp():
+        return display_state(read_state())
+    return display_state(_with_effective(config_state, status))
 
 
 async def effective_state_after_save(
@@ -173,12 +183,4 @@ def save_state(chat_uses_socks: object) -> dict:
         raise ValueError('chat_uses_socks 必须是布尔值')
     from . import wb2api
     data = wb2api.save_upstream_config({'upstream': {'inference_direct': not chat_uses_socks}})
-    state = _state_from_config(data)
-    if state.get('available'):
-        # 配置保存成功后立即让本端运行期缓存跟随刚写入的值，避免上游 /status
-        # 暂不可达时本地分组池继续沿用旧缓存（随后 /status 成功会再以真实运行期覆盖）。
-        from .. import config as app_config
-        setter = getattr(app_config, 'set_runtime_inference_direct', None)
-        if callable(setter):
-            setter(state.get('inference_direct'))
-    return state
+    return _state_from_config(data)

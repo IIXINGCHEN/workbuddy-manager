@@ -23,7 +23,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from .. import config, db, security
 from ..iputil import client_ip
 from ..services import chatproxy, proxyroutes as routesvc
-from ..services import proxyrefresh, reload
+from ..services import proxyrefresh, reload, wb2api
 from . import accounts as accounts_router
 
 router = APIRouter(prefix='/api', tags=['proxies'])
@@ -280,7 +280,7 @@ async def save_chat_proxy(request: Request, body: dict = Body(...),
     """
     try:
         state = await asyncio.to_thread(chatproxy.save_state, body.get('chat_uses_socks'))
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, wb2api.UpstreamConfigConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except OSError as exc:
         path = config.UPSTREAM_CONFIG
@@ -299,11 +299,8 @@ async def save_chat_proxy(request: Request, body: dict = Body(...),
     # “已生效”。
     effective = await chatproxy.effective_state_after_save(state)
     chatproxy.note_saved_state(effective)
-    # Include the newly opened grace window in the PUT response as well as
-    # subsequent GETs. Without this, a probe failure reports config state with
-    # no pending flag and the UI stops polling before the reload can converge.
-    effective = chatproxy._apply_pending(effective)
-    return {**effective, **result}
+    # 首次探测失败也带等待标记，前端才会继续轮询。
+    return {**chatproxy.display_state(effective), **result}
 
 
 @router.get('/settings/proxy')
