@@ -44,7 +44,7 @@ import anyio
 import httpx
 
 from .. import config, db, upstreamsvc
-from . import (credits as creditsvc, egress, grouppin, realm as realmsvc, renew, spendguard,
+from . import (accountrouting, credits as creditsvc, egress, grouppin, realm as realmsvc, renew, spendguard,
                streamdecode, tencent, upstreamerrors, wb2api)
 from .creditreserve import conflicted_uids, load_account_json, validate_credit_reserve
 from .filelock import file_lock
@@ -56,7 +56,7 @@ logger = logging.getLogger('workbuddy.grouppool')
 GROUP_ACCOUNT_HEADER = 'x-wb-group-account'
 
 _VALID_AUTH_FILE_RE = re.compile(r'^workbuddy[0-9A-Za-z_-]{0,80}\.json$')
-_STICKY_TTL_SECONDS = 1800
+_round_robin = accountrouting.RoundRobin()
 # 每个分组最多保留多少个会话粘性键：客户端可用一把组密钥持续发送唯一
 # conversation_id，不设上限会把内存与每次请求的清理扫描拖垮。
 _MAX_STICKY_PER_GROUP = 4096
@@ -193,6 +193,7 @@ def reset_state() -> None:
     with _lock:
         _runtime_by_group.clear()
         _sticky_by_group.clear()
+        _round_robin.clear()
         _model_busy_until.clear()
         _persist_dirty.clear()
         _persist_baseline.clear()
@@ -247,6 +248,7 @@ def forget_group(upstream: dict | None) -> None:
         with _lock:
             _runtime_by_group.pop(gkey, None)
             _sticky_by_group.pop(gkey, None)
+            _round_robin.clear(gkey)
             for key in [k for k in _model_busy_until if k[0] == gkey]:
                 del _model_busy_until[key]
             _persist_baseline.pop(gkey, None)
@@ -1171,6 +1173,7 @@ def _parse_group_account(path: Path, raw: object) -> dict | None:
         # 分组账号不在上游实例里，风险状态只能读本端表（不发 /status 探测）。
         '_risk_auth_dir': str(path.parent),
         '_risk_cached': True,
+        'priority': wb2api._priority_of(raw),
         'pick_weight': _pick_weight(raw.get('weight')),
     }
 
@@ -1223,13 +1226,13 @@ def _expiry_rank(account: dict, now: float) -> tuple[int, Decimal] | None:
 
 
 def _expiry_ranks(gkey: str, accounts: list[dict], realm: str,
-                  binding: tuple[str, str] | None) -> dict[str, tuple[int, Decimal]]:
+                  binding: tuple[str, str] | None, ttl: int) -> dict[str, tuple[int, Decimal]]:
     """在池锁外取缓存，避免与账单锁交叉。已有粘性和重复 UID 不参与临期首选。"""
     now = time.time()
     if binding:
         with _lock:
             hit = _sticky_by_group.get(gkey, {}).get(binding)
-        if hit and now - hit[1] <= _STICKY_TTL_SECONDS:
+        if hit and now - hit[1] <= ttl:
             return {}
     counts = Counter(a['uid'] for a in accounts if a['realm'] == realm)
     if len(counts) < 2:
@@ -1254,13 +1257,17 @@ def _select_next_account(
     tried: set[str],
     sticky_key: str = '',
     expiring_first: bool = False,
+    policy: accountrouting.Policy | None = None,
 ) -> dict | None:
-    """版本与健康检查 → 已有会话 → 首次分配可选临期优先 → 平滑加权轮询。"""
+    """版本与健康检查 → 最高可用层 → 有效会话 → 层内选取。"""
+    if policy is None:
+        policy = accountrouting.Policy(**config.DEFAULT_ACCOUNT_ROUTING)
+    accounts = policy.permitted(accounts, target_realm)
     # 两个版本可使用同一个 conversation_id，各自的绑定互不覆盖。
-    binding = (target_realm, sticky_key) if sticky_key else None
-    ranks = _expiry_ranks(gkey, accounts, target_realm, binding) if expiring_first and not tried else None
+    binding = (target_realm, sticky_key) if sticky_key and policy.ttl else None
+    ranks = (_expiry_ranks(gkey, accounts, target_realm, binding, policy.ttl)
+             if expiring_first and not tried and policy.strategy == 'weighted_round_robin' else None)
     now = time.time()
-    by_uid: dict[str, dict] = {}
     live: list[dict] = []
 
     with _lock:
@@ -1278,43 +1285,49 @@ def _select_next_account(
                 continue
             if rt.in_flight >= _MAX_IN_FLIGHT_PER_ACCOUNT:
                 continue
-            by_uid[uid] = acct
             live.append(acct)
 
         if not live:
             return None
 
+        live = accountrouting.highest_tier(live)
         if binding:
             sticky_map = _sticky_by_group.setdefault(gkey, {})
             hit = sticky_map.get(binding)
             if hit is not None:
                 bound_uid, last_ts = hit
-                if now - last_ts <= _STICKY_TTL_SECONDS and bound_uid in by_uid:
+                bound = next((a for a in live if a['uid'] == bound_uid), None)
+                if now - last_ts <= policy.ttl and bound is not None:
                     sticky_map[binding] = (bound_uid, now)
-                    return by_uid[bound_uid]
+                    return bound
 
         if ranks:
             best = min((ranks[a['uid']] for a in live if a['uid'] in ranks), default=None)
             if best is not None:
                 live = [a for a in live if ranks.get(a['uid']) == best]
 
-        # 标准平滑加权轮询（Smooth Weighted Round-Robin）
-        total_weight = sum(float(c['pick_weight']) for c in live)
-        best_acct = live[0]
-        best_score = -float('inf')
-        for acct in live:
-            rt = _runtime_for(gkey, acct['uid'])
-            rt.swrr_current += float(acct['pick_weight'])
-            if rt.swrr_current > best_score:
-                best_score = rt.swrr_current
-                best_acct = acct
-        _runtime_for(gkey, best_acct['uid']).swrr_current -= total_weight
+        if policy.strategy == 'round_robin':
+            best_acct = _round_robin.pick(gkey, target_realm, bare_model, live)
+        elif policy.strategy == 'priority_fill':
+            best_acct = accountrouting.priority_fill(live)
+        else:
+            # 默认保持原有的平滑加权轮询。
+            total_weight = sum(float(c['pick_weight']) for c in live)
+            best_acct = live[0]
+            best_score = -float('inf')
+            for acct in live:
+                rt = _runtime_for(gkey, acct['uid'])
+                rt.swrr_current += float(acct['pick_weight'])
+                if rt.swrr_current > best_score:
+                    best_score = rt.swrr_current
+                    best_acct = acct
+            _runtime_for(gkey, best_acct['uid']).swrr_current -= total_weight
 
         if binding:
             sticky_map = _sticky_by_group.setdefault(gkey, {})
             sticky_map[binding] = (best_acct['uid'], now)
             if len(sticky_map) > _MAX_STICKY_PER_GROUP:
-                expired_keys = [k for k, (_, ts) in sticky_map.items() if now - ts > _STICKY_TTL_SECONDS]
+                expired_keys = [k for k, (_, ts) in sticky_map.items() if now - ts > policy.ttl]
                 for k in expired_keys:
                     sticky_map.pop(k, None)
                 if len(sticky_map) > _MAX_STICKY_PER_GROUP:
@@ -2224,10 +2237,10 @@ def _draining(gkey: str, realm: str, owner: dict | None) -> bool:
 
 
 def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
-                       model: str) -> tuple[list[dict], _GroupResponse | None]:
+                       model: str, policy: accountrouting.Policy) -> tuple[list[dict], _GroupResponse | None]:
     """先按组、版本确定唯一归属，再进行限流、余额和认证检查。服务端拒绝不改变绑定。"""
     if group.get('local_single_account') is not True:
-        return accounts, None
+        return policy.permitted(accounts, realm), None
     from . import accountrisk
     try:
         scoped = [a for a in accounts if a['realm'] == realm]
@@ -2241,6 +2254,9 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
             if conflict:
                 return [], _unavailable('unavailable')
             if owner:
+                # 固定接单不能因为切层而自动换绑。显式禁止降级时等管理员交接。
+                if owner not in policy.permitted(scoped, realm):
+                    return [], _unavailable('unavailable')
                 # 仅请求准入时迁移文件名摘要，保留登录代次、撤销和所有等待。
                 file_id = grouppin.digest(owner['file'])
                 if file_id != record['file']:
@@ -2251,6 +2267,7 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
             paused = set(accountrisk.local_pauses(group['auth_dir']))
             now = time.time()
             scoped, conflicts = _initial_pin_files(scoped, now)
+            scoped = policy.permitted(scoped, realm)
             eligible = [
                 a for a in scoped
                 if a['uid'] not in paused and not a.get('credit_reserve_conflict')
@@ -2263,7 +2280,13 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
                 if conflicts:
                     return [], _unavailable('unavailable')
                 return [], _pool_error(gkey, scoped, realm, model, paused=paused)
-            owner = max(eligible, key=lambda a: a['pick_weight'])
+            eligible = accountrouting.highest_tier(eligible)
+            if policy.strategy == 'round_robin':
+                owner = _round_robin.pick(gkey, realm, model, eligible)
+            elif policy.strategy == 'priority_fill':
+                owner = accountrouting.priority_fill(eligible)
+            else:
+                owner = max(eligible, key=lambda a: a['pick_weight'])
             record = grouppin.new_owner(owner)
             snap.replace(realm, record)
             rt = _attach_pin(gkey, owner, snap, record)
@@ -2486,8 +2509,11 @@ class GroupPoolClient:
         gkey = _group_key(self.upstream)
         if busy := _model_busy(gkey, target_realm, bare_model):
             return busy
+        policy = await accountrouting.load_policy()
+        if policy is None:
+            return _unavailable('unavailable')
         accounts = _load_group_accounts(group_dir)
-        accounts, failure = _pinned_candidates(self.upstream, gkey, accounts, target_realm, bare_model)
+        accounts, failure = _pinned_candidates(self.upstream, gkey, accounts, target_realm, bare_model, policy)
         if failure is not None:
             return failure
         if not accounts:
@@ -2523,6 +2549,7 @@ class GroupPoolClient:
                 tried=tried,
                 sticky_key=sticky_key,
                 expiring_first=self._expiring_first,
+                policy=policy,
             )
             if acct is None:
                 break
@@ -2869,6 +2896,9 @@ class GroupPoolClient:
         """仅使用本分组目录内的可用账号拉取模型清单（绝不穿透到默认上游池）。"""
         if realm not in ('', 'cn', 'global'):
             return _oai_err_response('模型目录版本无效', 400, code='invalid_realm')
+        policy = await accountrouting.load_policy()
+        if policy is None:
+            return _unavailable('unavailable')
         group_dir = self._auth_dir()
         gkey = _group_key(self.upstream)
         accounts = _load_group_accounts(group_dir)
@@ -2882,7 +2912,7 @@ class GroupPoolClient:
         for target_realm in ((realm,) if realm else ('cn', 'global')):
             if not any(a['realm'] == target_realm for a in accounts):
                 continue
-            candidates, failure = _pinned_candidates(self.upstream, gkey, accounts, target_realm, '')
+            candidates, failure = _pinned_candidates(self.upstream, gkey, accounts, target_realm, '', policy)
             if failure is not None:
                 failures.append(failure)
                 continue
@@ -2895,7 +2925,19 @@ class GroupPoolClient:
             if not realm_accts:
                 failures.append(_pool_error(gkey, candidates, target_realm, ''))
                 continue
-            for acct in realm_accts[:3]:
+            # 未编排时仍按既有文件顺序取目录，不消耗聊天的轮询进度。
+            routed = policy.strategy != 'weighted_round_robin' or any(a['priority'] for a in realm_accts)
+            tried: set[str] = set()
+            for index in range(min(3, len(realm_accts))):
+                if routed:
+                    acct = _select_next_account(gkey, realm_accts, target_realm=target_realm,
+                                                bare_model='', tried=tried, policy=policy)
+                    if acct is None:
+                        failures.append(_pool_error(gkey, candidates, target_realm, ''))
+                        break
+                    tried.add(acct['uid'])
+                else:
+                    acct = realm_accts[index]
                 attempt = _Attempt.start(gkey, acct)
                 if await _account_paused(acct):
                     failures.append(_unavailable('paused'))
@@ -2992,6 +3034,9 @@ class GroupPoolClient:
             return _oai_err_response('搜索版本与路径不一致', 400,
                                      err_type='invalid_request_error', code='invalid_realm')
         realms = (realm,) if realm else ('cn', 'global')
+        policy = await accountrouting.load_policy()
+        if policy is None:
+            return _unavailable('unavailable')
         group_dir = self._auth_dir()
         gkey = _group_key(self.upstream)
         accounts = _load_group_accounts(group_dir)
@@ -3000,7 +3045,7 @@ class GroupPoolClient:
         if self.upstream.get('local_single_account') is True:
             realm = realm or ('cn' if any(a['realm'] == 'cn' for a in accounts) else 'global')
             realms = (realm,)
-            accounts, failure = _pinned_candidates(self.upstream, gkey, accounts, realm, '')
+            accounts, failure = _pinned_candidates(self.upstream, gkey, accounts, realm, '', policy)
             if failure is not None:
                 return failure
 
@@ -3033,6 +3078,7 @@ class GroupPoolClient:
                 acct = _select_next_account(
                     gkey, accounts, target_realm=r_candidate, bare_model='', tried=tried,
                     expiring_first=self._expiring_first,
+                    policy=policy,
                 )
                 if acct is not None:
                     break
@@ -3337,7 +3383,8 @@ def upstream_client(upstream: dict | None, timeout: float, *, connect: float = 5
                                       klass='inference')
 
 
-def _pin_status(gkey: str, realm: str, pins: dict, accounts: list[dict], pauses: dict, now: float) -> dict:
+def _pin_status(gkey: str, realm: str, pins: dict, accounts: list[dict], pauses: dict, now: float,
+                policy: accountrouting.Policy | None) -> dict:
     """有绑定时只看当前账号。未绑定时仅检查本版本能否接单，不选号、不建立粘性。"""
     owner = pins.get(realm)
     if _draining(gkey, realm, owner):
@@ -3346,12 +3393,15 @@ def _pin_status(gkey: str, realm: str, pins: dict, accounts: list[dict], pauses:
         return {'state': 'unavailable', 'reason': 'unavailable'}
 
     result = {'uid': owner['uid'][:8]} if owner else {}
+    if policy is None or (owner and owner not in policy.permitted(accounts, realm)):
+        return {**result, 'state': 'unavailable', 'reason': 'unavailable'}
     reasons: set[str] = set()
     earliest = None
     if owner:
         candidates = [owner]
     else:
         candidates, conflict = _initial_pin_files([a for a in accounts if a['realm'] == realm], now)
+        candidates = policy.permitted(candidates, realm)
         if conflict:
             reasons.add('unavailable')
     for acct in candidates:
@@ -3429,6 +3479,7 @@ def group_pool_status(upstream: dict) -> dict:
     }
 
     single: dict = {'enabled': upstream.get('local_single_account') is True}
+    policy = accountrouting.current_policy() if single['enabled'] else None
     inactive_auth = {}
     with _lock:
         if single['enabled']:
@@ -3437,7 +3488,7 @@ def group_pool_status(upstream: dict) -> dict:
             except grouppin.READ_ERRORS:
                 pins = {'cn': None, 'global': None}
             for realm in ('cn', 'global'):
-                single[realm] = _pin_status(gkey, realm, pins, accounts, pauses, now)
+                single[realm] = _pin_status(gkey, realm, pins, accounts, pauses, now, policy)
             # 余额按 UID 归属。已绑定的只认原文件，其他身份沿用首次接单的判据。
             owners = {a['uid']: a for a in pins.values() if a}
             accounts = [a for a in accounts if a['uid'] not in ambiguous and owners.get(a['uid'], a) is a]
@@ -3486,6 +3537,7 @@ def group_pool_status(upstream: dict) -> dict:
                 'nickname': acct['nickname'],
                 'realm': acct['realm'],
                 'credits': snap_by_uid.get(uid),
+                'priority': acct['priority'],
                 'credit_reserve': reserve,
                 'refresh_risk': risk,
                 'refresh_succeeded_at': acct.get('refresh_succeeded_at', 0),
