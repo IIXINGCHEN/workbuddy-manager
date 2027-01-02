@@ -886,6 +886,10 @@ export interface RequestLog {
    */
   cost: number | null;
   latency_ms: number;
+  /** 面板读到上游首个非空响应体片段时的延迟（毫秒）。0 有效，旧日志可能缺失。 */
+  first_byte_ms?: number | null;
+  /** 面板发出请求时使用的出口标签，不代表远端网关下一跳。 */
+  egress_route?: string | null;
   /**
    * 首字延迟（毫秒）：从发起上游请求到收到第一个含正文的 delta。
    * null = 未采集（非流式请求，或升级前的历史记录）。
@@ -895,13 +899,11 @@ export interface RequestLog {
   first_token_ms: number | null;
   /**
    * 首帧延迟（毫秒，issue #493）：从发起上游请求到收到第一个**带负载的
-   * `data:` 帧**。不区分 role / 推理 / 正文，与上游 TTFB 同口径。
+   * `data:` 帧**。不区分 role / 推理 / 正文，跳过保活注释等空帧。
    * null = 未采集（非流式请求、只有保活帧与 [DONE] 的空流、或升级前的旧记录）。
    *
-   * 与 first_token_ms 并存的原因：后者要等到首个含正文或推理的 delta，
-   * `effort=max` 推理阶段很长时两者能差上百秒。判断「建连/排队快慢」只能看
-   * 这一列，否则会把「模型想了多久」误读成「上游多久开始回话」。
-   * 注意 0 是合法值（同一秒内就回帧），判断缺失必须用 `!= null`。
+   * 首帧可能早于首个含正文或推理的 delta，也可能晚于首个响应体字节。
+   * 不足一毫秒时 0 也是合法值。
    */
   first_frame_ms: number | null;
   /**
