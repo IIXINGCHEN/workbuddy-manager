@@ -1419,7 +1419,7 @@
   "creditQueue": {
     "title": "Credit-based queue",
     "scope": "The limit applies separately to CN and Global in each group. Only groups with a local account directory and a dedicated upstream admin API are eligible. Separate directories on a shared endpoint are skipped.",
-    "rules": "For personal accounts, the queue checks live general credits, excluding frozen and model-specific credits. Accounts with unknown balances stay unchanged. Manually resumed accounts are protected and may exceed the target until you save again.",
+    "rules": "The queue verifies live general credits for personal accounts, excluding frozen and model-specific credits. Cached balances and upstream snapshots are for reference only. Unverified accounts stay unchanged. Only accounts paused by the queue can fill a vacancy automatically. Manually disabled accounts stay off. Manually resumed accounts can exceed the target until you save again.",
     "slots": "Active slots",
     "threshold": "Credit threshold",
     "interval_minutes": "Check interval (minutes)",
@@ -1444,6 +1444,7 @@
       "stale": "Account details changed"
     },
     "loadFailed": "Couldn’t load the credit queue. Try again.",
+    "unconfirmed": "The action could not be confirmed. Check the latest queue status before retrying.",
     "stale": "Another administrator changed these settings. Revert your draft to load the latest version.",
     "conflict": "The queue changed. Check the latest settings and status, then try again.",
     "reclaim": "Clear manual protection",
@@ -1455,6 +1456,13 @@
     "remaining": "{n} records await restoration or verification. Check the accounts and upstream before retrying.",
     "running": "Checking accounts…",
     "restoring": "Restoring accounts…",
+    "stage": {
+      "status": "Reading upstream status…",
+      "pacing": "Waiting between checks…",
+      "balance": "Checking live credits…",
+      "write": "Updating account status…"
+    },
+    "checked": "Checked {checked} · Unverified {unknown}",
     "reason": {
       "group_disabled": "Skipped because this group is disabled.",
       "local_pool": "This directory shares the default upstream address. Configure a dedicated upstream to include it.",

@@ -220,6 +220,12 @@ export interface CreditQueueStatus {
   plan: CreditQueuePlan;
   running: boolean;
   restoring: boolean;
+  progress?: {
+    group_id: number;
+    stage: 'status' | 'pacing' | 'balance' | 'write';
+    checked: number;
+    unknown: number;
+  };
   groups: Array<{
     id: number;
     name: string;
