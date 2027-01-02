@@ -784,7 +784,9 @@ class UpdaterEnvInjectionTest(_Base):
         # `_claim_lock()` 会真的建锁并把 pid 改写成假 worker pid（1）。下次跑
         # 同一用例时 `_lock_active()` 认为更新仍在进行，这条与锁无关的用例就会
         # 莫名其妙变红 —— 套件因此不可重复。
-        with mock.patch.object(updater, '_updater_script', return_value=script), \
+        # 此处验证能够启动更新器的部署方式。Windows native 的拒绝路径单独测试。
+        with mock.patch.object(updater.config, 'WB2API_MODE', 'docker'), \
+                mock.patch.object(updater, '_updater_script', return_value=script), \
                 mock.patch.object(updater, '_lock_active', return_value=False), \
                 mock.patch.object(updater.subprocess, 'Popen', fake_popen), \
                 mock.patch.object(updater, '_write_initial_status'), \
