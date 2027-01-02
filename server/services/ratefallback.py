@@ -12,7 +12,7 @@ import re
 from typing import Any, Awaitable, Callable
 
 from .. import db, keysvc
-from . import egress, grouppool, upstreamerrors
+from . import egress, grouppool, requesttiming, upstreamerrors
 
 logger = logging.getLogger('workbuddy.ratefallback')
 
@@ -170,7 +170,8 @@ async def post_with_fallback(
     async def _send():
         async with grouppool.upstream_client(upstream, timeout_fn(), connect=5) as client:
             egress.set_current_route(egress.route_of(client))
-            resp = await client.post(url, json=body, headers=headers)
+            with requesttiming.measure():
+                resp = await client.post(url, json=body, headers=headers)
             egress.set_current_route(egress.route_of(client) or egress.current_request_route())
         try:
             data = resp.json()
@@ -215,7 +216,8 @@ async def stream_with_fallback(
         try:
             egress.set_current_route(egress.route_of(client))
             req = client.build_request('POST', url, json=body, headers=headers)
-            resp = await client.send(req, stream=True)
+            with requesttiming.measure():
+                resp = await client.send(req, stream=True)
         except BaseException:
             await client.aclose()
             raise

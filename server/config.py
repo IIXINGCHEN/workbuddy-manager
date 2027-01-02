@@ -1115,7 +1115,10 @@ def _transport_limits():
 def _build_client(tmo, proxy: str | None):  # noqa: ANN001, ANN202
     import httpx
 
-    kwargs: dict = {'timeout': tmo, 'trust_env': False}
+    from .services import requesttiming
+
+    kwargs: dict = {'timeout': tmo, 'trust_env': False,
+                    'event_hooks': {'response': [requesttiming.response_hook]}}
     limits = _transport_limits()
     if limits is not None:
         kwargs['limits'] = limits

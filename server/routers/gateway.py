@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, logsafe, upstreamsvc
 from ..services import streamdecode, upstreamerrors
-from ..services import egress, grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, ratefallback, spendguard, tap as tap_svc, tencent, upstreamtimeout
+from ..services import egress, grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, ratefallback, requesttiming, spendguard, tap as tap_svc, tencent, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -923,7 +923,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
     first_token 为首字延迟（毫秒）。None 表示未采集到：非流式请求本来就没有
     中间过程，历史记录也没这个值，因此同样用 NULL 存，而不是 0。
 
-    first_byte 为首字节延迟（毫秒）：流式=响应头/首个原始块到达，非流式=响应头；
+    first_byte 为首字节延迟（毫秒）：收到第一段非空响应体的时间，无法采集时留空；
     用于把「建连 + SOCKS5 握手」的耗时与「上游开始出帧」分开，便于对比直连与代理。
 
     egress_route 为本次实际出口标签（线路名 / direct / global / internal），
@@ -2010,7 +2010,7 @@ async def _chat(request: Request, upstream_path: str):
                 http_failure_fn=_http_failure,
                 timeout_fn=upstreamtimeout.read_timeout_seconds,
             )
-            first_byte_ms = int((time.time() - started) * 1000)
+            first_byte_ms = requesttiming.first_byte_ms(resp, started)
             latency = int((time.time() - started) * 1000)
             raw_usage = data.get('usage') if isinstance(data, dict) else None
             usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -2064,7 +2064,7 @@ async def _chat(request: Request, upstream_path: str):
             handshake_fn=_stream_handshake,
             timeout_fn=upstreamtimeout.read_timeout_seconds,
         )
-        first_byte_ms = int((time.time() - started) * 1000)
+        first_byte_ms = requesttiming.first_byte_ms(resp, started)
     except Exception as exc:  # noqa: BLE001
         diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
@@ -2102,7 +2102,6 @@ async def _chat(request: Request, upstream_path: str):
         # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
         # 与上面的首字分开记，见 `_record` 的注释。
         first_frame_ms: int | None = None
-        first_body_seen = False
         # `aiter_bytes` 不保证按行/按帧切块，`data:` 可能被 chunk 边界切开，
         # 所以留一段跨块残片再判定。判定成功后清空，不再累积；未成功时只保留
         # 最后一行 —— 纯保活流会一直发 `: keepalive`，不能让缓冲无限长。
@@ -2124,9 +2123,10 @@ async def _chat(request: Request, upstream_path: str):
                 if await request.is_disconnected():
                     error_text = CLIENT_DISCONNECTED
                     break
-                if not first_body_seen:
-                    first_body_seen = True
-                    first_byte_ms = int((time.time() - started) * 1000)
+                if first_byte_ms is None and upstream_chunk:
+                    first_byte_ms = requesttiming.first_byte_ms(resp, started)
+                    if first_byte_ms is None:
+                        first_byte_ms = max(0, int((time.time() - started) * 1000))
                 piece = decoder.decode(upstream_chunk)
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次，且与下面的 `last_activity_at` 互不干扰

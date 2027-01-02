@@ -1204,7 +1204,7 @@ async def messages(request: Request):
                 http_failure_fn=gateway._http_failure,
                 timeout_fn=upstreamtimeout.read_timeout_seconds,
             )
-            first_byte_ms = int((time.time() - started) * 1000)
+            first_byte_ms = gateway.requesttiming.first_byte_ms(resp, started)
             latency = int((time.time() - started) * 1000)
             raw_usage = data.get('usage') if isinstance(data, dict) else None
             usage = raw_usage if isinstance(raw_usage, dict) else {}
@@ -1281,7 +1281,7 @@ async def messages(request: Request):
             timeout_fn=upstreamtimeout.read_timeout_seconds,
             handshake_limit=MAX_SSE_BUFFER,
         )
-        first_byte_ms = int((time.time() - started) * 1000)
+        first_byte_ms = gateway.requesttiming.first_byte_ms(resp, started)
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
@@ -1346,7 +1346,6 @@ async def messages(request: Request):
         # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
         # 与首字分开记，口径见 `gateway._has_data_frame` / `gateway._record`。
         first_frame_ms: int | None = None
-        first_body_seen = False
         # chunk 边界可能把 `data:` 行切开，留一段残片跨块判定（见 gateway 同名注释）。
         first_frame_buf = ''
         abort = False   # 中途出错需中止转发（缓冲超限 / 上游回 error 帧）
@@ -1363,9 +1362,10 @@ async def messages(request: Request):
                     error_text = gateway.CLIENT_DISCONNECTED
                     abort = True
                     break
-                if not first_body_seen:
-                    first_body_seen = True
-                    first_byte_ms = int((time.time() - started) * 1000)
+                if first_byte_ms is None and piece:
+                    first_byte_ms = gateway.requesttiming.first_byte_ms(resp, started)
+                    if first_byte_ms is None:
+                        first_byte_ms = max(0, int((time.time() - started) * 1000))
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 一个记首次到达、一个记最近活跃，互不覆盖。

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import config
-from .logsafe import has_credentials, redact_log_error, redact_log_text
+from .logsafe import has_credentials, redact_log_error, redact_log_text, safe_egress_label
 
 logger = logging.getLogger('workbuddy.db')
 
@@ -189,7 +189,7 @@ CREATE TABLE IF NOT EXISTS request_logs (
   -- 这一列。NULL = 未采集（非流式、只有保活与 [DONE] 的空流，或本列上线前的
   -- 历史记录）。
   first_frame_ms    INTEGER,
-  -- 首字节到达时刻（ms）：流式=首个原始响应块，非流式=响应头（含建连/SOCKS5 握手）。
+  -- 首字节到达时刻（ms）：第一个非空响应体分块（含建连和等待响应时间）。
   -- 与 first_frame_ms 对比可区分「建连/TTFB」与「上游开始出帧」。
   first_byte_ms     INTEGER,
   -- 本次请求的出口标签（线路名 / direct / global / internal）；NULL=未采集或旧记录，
@@ -1934,7 +1934,7 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
          fields.get('latency_ms'), fields.get('first_token_ms'),
          fields.get('first_frame_ms'), fields.get('first_byte_ms'),
-         _clean(fields.get('egress_route'), 64) or None, fields.get('ua'),
+         safe_egress_label(fields.get('egress_route'), admin=True), fields.get('ua'),
          redact_log_error(fields.get('error')), fields.get('stream'), fields.get('credit'),
          fields.get('realm'), clean_account_label(account) if account is not None else None,
          fields.get('cache_hit_tokens'),

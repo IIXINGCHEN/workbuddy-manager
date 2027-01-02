@@ -1813,7 +1813,9 @@ class _GroupResponse:
         closer=None,
         account_label: str = '',
         route: str = '',
+        upstream_response=None,
     ) -> None:
+        self.extensions = getattr(upstream_response, 'extensions', {})
         self.status_code = status_code
         self.wb_group_account = str(account_label or '').strip()
         # 本次推理使用的出口标签（线路名 / direct / global）；网关据此写日志。
@@ -2705,6 +2707,7 @@ class GroupPoolClient:
                     'response': _GroupResponse(
                         200,
                         json_data=completion,
+                        upstream_response=resp,
                         headers={
                             'content-type': 'application/json',
                             GROUP_ACCOUNT_HEADER: label,
@@ -2815,6 +2818,7 @@ class GroupPoolClient:
                     **({'retry-after': str(wait)} if wait else {}),
                 },
                 byte_stream=_stream_bytes(),
+                upstream_response=resp,
                 closer=_close_resources,
                 route=egress.route_of(client),
             )
