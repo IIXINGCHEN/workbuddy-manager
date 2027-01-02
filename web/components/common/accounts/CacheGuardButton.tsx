@@ -141,7 +141,8 @@ function GuardDialog({upstreamId, groupName, onChange, close}: Omit<Props, 'paus
                 }}>
                   <div className="flex items-center justify-between gap-4">
                     <Label className="leading-5" htmlFor={id + '-enabled'}>{t('cacheGuard.enable')}</Label>
-                    <Switch id={id + '-enabled'} checked={draft.enabled} disabled={!!busy}
+                    <Switch id={id + '-enabled'} aria-label={t('cacheGuard.enable')}
+                            checked={draft.enabled} disabled={!!busy}
                             onCheckedChange={(enabled) => setDraft({...draft, enabled})} />
                   </div>
                   <p className="text-xs leading-5 text-muted-foreground">

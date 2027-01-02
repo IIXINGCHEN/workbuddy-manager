@@ -169,6 +169,9 @@ class PostParamLocationAuditTest(unittest.TestCase):
         # 账号分组（多账号池）：下列写端点都接受 `?upstream_id=` 指定作用于哪个
         # 分组（前端 accountApi 统一按 query 拼；缺省不传 = 默认分组）。
         # 账号拖拽排序（issue #433）：顺序按分组建键，前端按 query 传分组。
+        # 缓存保护与账号管理使用同一分组查询参数，规则和复核标识在请求体中。
+        '/api/cache-guard': {'upstream_id'},
+        '/api/cache-guard/resume': {'upstream_id'},
         '/api/accounts/order': {'upstream_id'},
         '/api/accounts/checkin-all': {'upstream_id'},
         # 领取活动补偿：与 checkin-all 同形，按 `?upstream_id=` 指定分组。
