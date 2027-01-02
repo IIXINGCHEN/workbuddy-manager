@@ -1875,6 +1875,14 @@ class _GroupResponse:
             await self._closer()
 
 
+class _DispatchStopped(Exception):
+    """排队期间准入状态变更。原样保留本地拒绝，不记线路失败、不重试。"""
+
+    def __init__(self, response: _GroupResponse):
+        super().__init__()
+        self.response = response
+
+
 def _managed_exit(client) -> bool:
     """按初始策略判定。即使出口层已显式切到直连，也不能再换账号重放。"""
     return isinstance(client, egress.BoundClient) and client.decision.source not in ('direct', 'class-direct')
@@ -2155,6 +2163,11 @@ def _preflight_rejection(guard: spendguard.SpendGuard, gkey: str, uid: str, labe
                          attempt: _Attempt) -> _GroupResponse | None:
     """余额或模型预检收到明确拒绝时直接终止，不再改选其它账号。"""
     if not guard.refusal:
+        # 绑定线路缺失、建连失败或超时可能只表现为查账不可用。不能让这次
+        # 请求落到未绑定账号上直连；已核实余额不足、占用中仍可按原规则预选。
+        if (attempt.account.get('proxy') and guard.reserve_reason in
+                ('unverified', 'unavailable', 'timeout', 'stale')):
+            return _reserve_error(guard.reserve_reason)
         return None
     status, code, signal, wait = guard.refusal
     if 300 <= status < 400:
@@ -2395,7 +2408,8 @@ class GroupPoolClient:
     def _auth_dir(self) -> Path:
         return Path(str(self.upstream.get('auth_dir') or '').strip())
 
-    async def _open_account_client(self, acct: dict, klass: str = 'inference'):
+    async def _open_account_client(self, gkey: str, attempt: _Attempt, label: str,
+                                   model: str = '', *, klass: str = 'inference'):
         """按流量类别选出口并返回带健康/限流的客户端包装。
 
         `klass='inference'`（默认，聊天/生图/视频生成）：
@@ -2404,8 +2418,29 @@ class GroupPoolClient:
         `klass='account'`（账号任务类，如 /v1/tools/search）：始终走账号绑定
           线路，不受「聊天直连」开关影响（与上游 account 流量分类一致）。
         """
-        return egress.open_client(acct, klass, timeout=self.timeout,
-                                  connect=self.connect)
+        acct = attempt.account
+
+        async def check_before_send() -> None:
+            # 限流排队和显式换线都可能跨越暂停、重登、改绑或保留额度调整。
+            # 只复核本地快照，不能在已持有账号并发名额时嵌套发送查账请求。
+            if await _account_paused(acct):
+                raise _DispatchStopped(_unavailable('paused', label))
+            if model and (busy := _model_busy(gkey, acct['realm'], model)):
+                raise _DispatchStopped(busy)
+            if not _can_dispatch(self.upstream, gkey, attempt, model):
+                raise _DispatchStopped(_auth_error('account_changed', label))
+            if 0 < acct['expires_at'] <= time.time():
+                raise _DispatchStopped(_auth_error('token_expired', label))
+            try:
+                current = spendguard._current_source(acct)
+            except (OSError, ValueError, RuntimeError):
+                current = False
+            if not current:
+                raise _DispatchStopped(_reserve_error('stale'))
+
+        client = egress.open_client(acct, klass, timeout=self.timeout, connect=self.connect)
+        client.before_request = check_before_send
+        return client
 
     async def _prepare_dispatch(
         self, gkey: str, attempt: _Attempt, label: str, model: str = '',
@@ -2634,7 +2669,7 @@ class GroupPoolClient:
             # 账号归属通过 wb_group_account 写管理端日志，绝不拼进消息。
             client = None
             try:
-                client = await self._open_account_client(acct)
+                client = await self._open_account_client(gkey, attempt, label, bare_model)
                 if want_stream:
                     req = client.build_request('POST', url, json=outbound_body, headers=headers)
                     resp = await client.send(req, stream=True, **guard.request_options)
@@ -2656,6 +2691,8 @@ class GroupPoolClient:
             except Exception as exc:  # noqa: BLE001
                 if want_stream and client is not None:
                     await _close_group_stream(None, client)
+                if isinstance(exc, _DispatchStopped):
+                    return {'kind': 'no_retry', 'response': exc.response}
                 if client is None or egress.is_egress_error(exc) or _managed_exit(client):
                     return {'kind': 'no_retry', 'response': _egress_failure(label, client)}
                 # 只有直连建连失败可确认请求未发出。读写超时或协议异常可能已经扣费。
@@ -2918,7 +2955,8 @@ class GroupPoolClient:
                     elif 'credit_exhausted' in refused:
                         failures.append(_unavailable('credit_exhausted', label, until))
                 if not ok or not isinstance(models, list) or not models:
-                    if refused:
+                    # 目录接口把失效线路归为普通取数失败，不能换到直连账号重发。
+                    if refused or acct.get('proxy'):
                         break
                     continue
                 for m in models:
@@ -3033,7 +3071,7 @@ class GroupPoolClient:
                 search_base = AGENTTOOL_BASE_GLOBAL if acct_realm == 'global' else AGENTTOOL_BASE_CN
                 bound_search = None
                 try:
-                    bound_search = await self._open_account_client(acct, 'account')
+                    bound_search = await self._open_account_client(gkey, attempt, label, klass='account')
                     async with bound_search as client:
                         resp = await client.post(
                             f'{search_base}{AGENTTOOL_SEARCH_PATH}',
@@ -3042,7 +3080,8 @@ class GroupPoolClient:
                             **guard.request_options,
                         )
                         raw = await resp.aread()
-                        status_code = resp.status_code
+                except _DispatchStopped as exc:
+                    return exc.response
                 except Exception as exc:  # noqa: BLE001
                     if bound_search is None or egress.is_egress_error(exc) or _managed_exit(bound_search):
                         return _egress_failure(label, bound_search)
@@ -3054,78 +3093,85 @@ class GroupPoolClient:
             finally:
                 _finish_attempt(gkey, uid, guard, attempt=attempt)
 
-            text = raw.decode('utf-8', errors='replace')
-            if 200 <= status_code < 300:
-                try:
-                    data = json.loads(text)
-                except (ValueError, RecursionError):
-                    return _oai_err_response('上游搜索响应无效', 502, code='invalid_response',
-                                             account_label=label)
-                # 只解释错误信封。成功搜索结果中的数字和文本不能触发账号暂停。
-                code = str(data.get('code', '')).strip() if isinstance(data, dict) else ''
-                if isinstance(data, dict) and data.get('error'):
-                    code = str(tencent._parse_error_body(text, status_code)[0]).strip()
-                if code == '15001':
-                    deadline = time.time() + (upstreamerrors.retry_seconds(resp.headers, text) or 600)
-                    with _state_change(gkey, uid, attempt) as rt:
-                        if rt is None:
-                            return _auth_error('account_changed', label)
-                        rt.wait_until(deadline, '15001 web search quota')
-                    return _oai_err_response('搜索配额已耗尽', 429, err_type='rate_limit_error',
-                                             code='quota_web_search', account_label=label, retry_at=rt.cool_until)
-                if code in _WAIT_STATUS:
-                    status_code = _WAIT_STATUS[code]
-                elif signal := upstreamerrors.auth_signal(status_code, text, resp.headers, access_only=True):
-                    verdict = _classify_failure(gkey, uid, '', status_code, signal, text,
-                                                headers=resp.headers, auth_signal=signal, attempt=attempt)
-                    return _auth_error(verdict, label, gkey=gkey, uid=uid)
-                elif rejection := upstreamerrors.request_error(status_code, data):
-                    return _request_error(rejection['code'], label)
-                elif code in _REQUEST_REJECTIONS or code in ('14017', '11140'):
-                    status_code = 403
-                elif code not in ('0', '200', '') or (isinstance(data, dict) and data.get('error')):
-                    return _oai_err_response('上游拒绝搜索请求', 502, code='upstream_error', account_label=label)
-                else:
-                    if code == '0':
-                        _note_success(gkey, uid, attempt)
-                    return _GroupResponse(200, json_data=data, account_label=label,
-                                          route=egress.route_of(bound_search))
-            else:
-                code, _ = tencent._parse_error_body(text, status_code)
-
-            verdict = _classify_failure(gkey, uid, '', status_code, code, text, headers=resp.headers,
-                                        attempt=attempt)
-            if verdict in upstreamerrors.AUTH_MESSAGES or verdict == 'account_changed':
-                return _auth_error(verdict, label, gkey=gkey, uid=uid)
-            if verdict in ('request_rejected', 'queue'):
-                if verdict == 'request_rejected' and (reason := tencent._request_reason(code, text, resp.status_code)):
-                    return _request_error(reason, label)
-                wait = upstreamerrors.retry_seconds(resp.headers, text)
-                if verdict == 'queue':
-                    return _oai_err_response('上游搜索排队中', 429, err_type='rate_limit_error',
-                                             code='upstream_queue', account_label=label,
-                                             retry_at=time.time() + wait if wait else None)
-                return _oai_err_response('上游拒绝搜索请求', 403, code='request_rejected', account_label=label)
-            if (verdict in ('rate_limit', 'credit_exhausted') or status_code in (402, 403, 503)
-                    or (verdict == 'rotate' and (upstreamerrors.retry_seconds(resp.headers, text)
-                                                 or tencent._retry_disabled(text)))):
-                with _lock:
-                    until = _runtime_for(gkey, uid).cool_until
-                if status_code == 402 or verdict == 'credit_exhausted':
-                    return _unavailable('credit_exhausted', label, until)
-                if verdict != 'rate_limit':
-                    return _unavailable('cooling', label, until)
-                return _oai_err_response('上游网页搜索请求过于频繁', 429,
-                                         err_type='rate_limit_error', code='rate_limit',
-                                         retry_at=until, account_label=label)
-            if verdict == 'client_error':
-                return _oai_err_response('上游拒绝搜索参数', 400, err_type='invalid_request_error',
-                                         code='invalid_search_request', account_label=label)
-            return _oai_err_response('上游拒绝搜索请求', 502, code='upstream_error', account_label=label)
+            result = self._search_result(gkey, attempt, label, resp, raw)
+            result.wb_egress_route = egress.route_of(bound_search)
+            return result
 
         if reserve_skipped and len(reserve_skipped) == len(tried):
             return _reserve_error(*reserve_skipped)
         return _pool_error(gkey, accounts, realm, '', label=last_label, paused=paused)
+
+    @staticmethod
+    def _search_result(gkey: str, attempt: _Attempt, label: str, resp, raw: bytes) -> _GroupResponse:
+        uid = attempt.account['uid']
+        status_code = resp.status_code
+        text = raw.decode('utf-8', errors='replace')
+        if 200 <= status_code < 300:
+            try:
+                data = json.loads(text)
+            except (ValueError, RecursionError):
+                return _oai_err_response('上游搜索响应无效', 502, code='invalid_response',
+                                         account_label=label)
+            # 只解释错误信封。成功搜索结果中的数字和文本不能触发账号暂停。
+            code = str(data.get('code', '')).strip() if isinstance(data, dict) else ''
+            if isinstance(data, dict) and data.get('error'):
+                code = str(tencent._parse_error_body(text, status_code)[0]).strip()
+            if code == '15001':
+                deadline = time.time() + (upstreamerrors.retry_seconds(resp.headers, text) or 600)
+                with _state_change(gkey, uid, attempt) as rt:
+                    if rt is None:
+                        return _auth_error('account_changed', label)
+                    rt.wait_until(deadline, '15001 web search quota')
+                return _oai_err_response('搜索配额已耗尽', 429, err_type='rate_limit_error',
+                                         code='quota_web_search', account_label=label, retry_at=rt.cool_until)
+            if code in _WAIT_STATUS:
+                status_code = _WAIT_STATUS[code]
+            elif signal := upstreamerrors.auth_signal(status_code, text, resp.headers, access_only=True):
+                verdict = _classify_failure(gkey, uid, '', status_code, signal, text,
+                                            headers=resp.headers, auth_signal=signal, attempt=attempt)
+                return _auth_error(verdict, label, gkey=gkey, uid=uid)
+            elif rejection := upstreamerrors.request_error(status_code, data):
+                return _request_error(rejection['code'], label)
+            elif code in _REQUEST_REJECTIONS or code in ('14017', '11140'):
+                status_code = 403
+            elif code not in ('0', '200', '') or (isinstance(data, dict) and data.get('error')):
+                return _oai_err_response('上游拒绝搜索请求', 502, code='upstream_error', account_label=label)
+            else:
+                if code == '0':
+                    _note_success(gkey, uid, attempt)
+                return _GroupResponse(200, json_data=data, account_label=label)
+        else:
+            code, _ = tencent._parse_error_body(text, status_code)
+
+        verdict = _classify_failure(gkey, uid, '', status_code, code, text, headers=resp.headers,
+                                    attempt=attempt)
+        if verdict in upstreamerrors.AUTH_MESSAGES or verdict == 'account_changed':
+            return _auth_error(verdict, label, gkey=gkey, uid=uid)
+        if verdict in ('request_rejected', 'queue'):
+            if verdict == 'request_rejected' and (reason := tencent._request_reason(code, text, resp.status_code)):
+                return _request_error(reason, label)
+            wait = upstreamerrors.retry_seconds(resp.headers, text)
+            if verdict == 'queue':
+                return _oai_err_response('上游搜索排队中', 429, err_type='rate_limit_error',
+                                         code='upstream_queue', account_label=label,
+                                         retry_at=time.time() + wait if wait else None)
+            return _oai_err_response('上游拒绝搜索请求', 403, code='request_rejected', account_label=label)
+        if (verdict in ('rate_limit', 'credit_exhausted') or status_code in (402, 403, 503)
+                or (verdict == 'rotate' and (upstreamerrors.retry_seconds(resp.headers, text)
+                                             or tencent._retry_disabled(text)))):
+            with _lock:
+                until = _runtime_for(gkey, uid).cool_until
+            if status_code == 402 or verdict == 'credit_exhausted':
+                return _unavailable('credit_exhausted', label, until)
+            if verdict != 'rate_limit':
+                return _unavailable('cooling', label, until)
+            return _oai_err_response('上游网页搜索请求过于频繁', 429,
+                                     err_type='rate_limit_error', code='rate_limit',
+                                     retry_at=until, account_label=label)
+        if verdict == 'client_error':
+            return _oai_err_response('上游拒绝搜索参数', 400, err_type='invalid_request_error',
+                                     code='invalid_search_request', account_label=label)
+        return _oai_err_response('上游拒绝搜索请求', 502, code='upstream_error', account_label=label)
 
 
 class _InFlightHandOff(dict):
