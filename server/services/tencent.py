@@ -960,6 +960,7 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
             payload['skip_tasks'] = True
 
         # 账号路由优先级：文件没提就沿用旧值，显式 0 → 不写该键（清除，默认层）。
+        wb2api._priority_key(old, writing=True)
         if 'priority' in account:
             priority = wb2api._validate_priority(account['priority'])
             if priority:

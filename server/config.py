@@ -400,83 +400,150 @@ ACCOUNT_ROUTING_STRATEGIES = ('round_robin', 'weighted_round_robin', 'priority_f
 ACCOUNT_ROUTING_FAILOVER = ('fail_closed', 'tier_fallback')
 
 
-def account_routing_config() -> dict:
-    """账号路由编排的网关策略（存 settings.account_routing，缺省兼容旧行为）。"""
-    try:
-        from . import db
-        stored = db.get_setting('account_routing', {}) or {}
-    except Exception:  # noqa: BLE001
-        stored = {}
-    if not isinstance(stored, dict):
-        stored = {}
-    out = dict(DEFAULT_ACCOUNT_ROUTING)
-    strategy = str(stored.get('strategy') or out['strategy']).lower()
-    if strategy in ACCOUNT_ROUTING_STRATEGIES:
-        out['strategy'] = strategy
-    out['affinity'] = stored.get('affinity', True) is not False
-    try:
-        ttl = int(stored.get('affinity_ttl_seconds', out['affinity_ttl_seconds']))
-    except (TypeError, ValueError):
-        ttl = out['affinity_ttl_seconds']
-    out['affinity_ttl_seconds'] = max(0, min(86400, ttl))
-    failover = str(stored.get('failover') or out['failover']).lower()
-    if failover in ACCOUNT_ROUTING_FAILOVER:
-        out['failover'] = failover
-    return out
+class AccountRoutingError(RuntimeError):
+    """配置不可用或保存发生冲突，不把底层路径、凭据或数据库异常返回给客户端。"""
 
 
-def save_account_routing_config(patch: dict) -> dict:
-    """校验并保存账号路由网关策略；未知值拒绝（400）。"""
-    if not isinstance(patch, dict):
+def _account_routing_values(values: dict, *, stored: bool = False) -> dict:
+    """面板和 Go 网关共享的已知字段。文件中的扩展字段只保留在原处。"""
+    if not isinstance(values, dict):
         raise ValueError('网关策略必须是对象')
-    current = account_routing_config()
-    if 'strategy' in patch:
-        strategy = str(patch.get('strategy') or '').lower()
-        if strategy not in ACCOUNT_ROUTING_STRATEGIES:
-            raise ValueError('strategy 只能是 round_robin / weighted_round_robin / priority_fill')
-        current['strategy'] = strategy
-    if 'affinity' in patch:
-        if not isinstance(patch['affinity'], bool):
-            raise ValueError('affinity 必须是布尔值')
-        current['affinity'] = patch['affinity']
-    if 'affinity_ttl_seconds' in patch:
-        raw_ttl = patch['affinity_ttl_seconds']
-        # JSON 里 true 会被 Python 当成 int 子类（int(True)==1）；12.5 会被静默
-        # 截断成 12。两者都必须拒绝，与前端校验保持同一口径。
-        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, (int, float)):
-            raise ValueError('affinity_ttl_seconds 必须是整数')
-        if isinstance(raw_ttl, float) and (not raw_ttl.is_integer() or raw_ttl in (float('inf'), float('-inf'))):
-            raise ValueError('affinity_ttl_seconds 必须是整数')
-        ttl = int(raw_ttl)
-        if not 0 <= ttl <= 86400:
-            raise ValueError('affinity_ttl_seconds 需在 0 到 86400 之间')
-        current['affinity_ttl_seconds'] = ttl
-    if 'failover' in patch:
-        failover = str(patch.get('failover') or '').lower()
-        if failover not in ACCOUNT_ROUTING_FAILOVER:
-            raise ValueError('failover 只能是 fail_closed / tier_fallback')
-        current['failover'] = failover
-    # Mirror to upstream config.json before committing DB so a read-only or
-    # corrupted config file fails the save cleanly instead of leaving policy
-    # half-applied. The Go default pool hot-reloads this section every ~5s;
-    # local group pool reads the DB copy (missing file = pure env deploy skips).
+    if not stored and (not values or values.keys() - DEFAULT_ACCOUNT_ROUTING.keys()):
+        raise ValueError('请提交非空的账号路由策略，且仅包含受支持的字段')
+    result = {}
+    for field, default in DEFAULT_ACCOUNT_ROUTING.items():
+        if field not in values:
+            continue
+        raw = values[field]
+        # Go 在默认配置上反序列化，null 和空枚举采用对应默认值。
+        if stored and raw is None:
+            raw = default
+        if field == 'affinity':
+            if not isinstance(raw, bool):
+                raise ValueError('affinity 必须是布尔值')
+        elif field == 'affinity_ttl_seconds':
+            # JSON 客户端可能序列化为 120.0，写配置前务必转为 Go 接受的整数。
+            if not stored and isinstance(raw, float) and raw.is_integer():
+                raw = int(raw)
+            if type(raw) is not int or not 0 <= raw <= 86400:
+                raise ValueError('affinity_ttl_seconds 必须是 0 到 86400 之间的整数')
+        else:
+            choices = ACCOUNT_ROUTING_STRATEGIES if field == 'strategy' else ACCOUNT_ROUTING_FAILOVER
+            if isinstance(raw, str):
+                raw = raw.strip().lower()
+                if stored and not raw:
+                    raw = default
+            if raw not in choices:
+                raise ValueError(f"{field} 只能是 {' / '.join(choices)}")
+        result[field] = raw
+    return result
+
+
+def _routing_json_object(pairs: list[tuple[str, object]]) -> dict:
+    # 重新序列化会折叠重复键，不能在修改策略时顺带改掉其他网关设置。
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('上游配置存在重复字段')
+    return obj
+
+
+def _read_account_routing_file() -> tuple[os.stat_result | None, dict]:
+    from stat import S_ISREG
+
     path = UPSTREAM_CONFIG
     try:
-        if path.is_file():
-            import json
-            from .services.filelock import upstream_config_lock
-            from .services.tencent import _atomic_write_json
-            with upstream_config_lock():
-                raw = json.loads(path.read_text(encoding='utf-8'))
-                if not isinstance(raw, dict):
-                    raise ValueError('上游配置文件不是合法的 JSON 对象')
-                raw['account_routing'] = dict(current)
-                _atomic_write_json(path, raw)
-    except OSError as exc:
-        raise ValueError(f'上游配置文件写不进去：{path}（{exc}）') from None
+        before = path.lstat()
+    except FileNotFoundError:
+        # 纯环境变量部署没有共享配置文件，只能设置面板的同址账号池。
+        return None, {}
+    if not S_ISREG(before.st_mode):
+        raise AccountRoutingError('上游配置必须是普通文件，请检查挂载方式')
+    raw = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_routing_json_object)
+    if not isinstance(raw, dict) or any(
+            key != 'account_routing' and key.casefold() == 'account_routing' for key in raw):
+        raise ValueError('上游配置的账号路由字段不正确')
+    section = raw.get('account_routing')
+    if section is not None and (not isinstance(section, dict) or any(
+            key.casefold() in DEFAULT_ACCOUNT_ROUTING and key not in DEFAULT_ACCOUNT_ROUTING
+            for key in section)):
+        raise ValueError('上游账号路由配置不正确')
+    return before, raw
+
+
+def _effective_account_routing(source: object) -> dict:
+    return {**DEFAULT_ACCOUNT_ROUTING, **_account_routing_values(
+        {} if source is None else source, stored=True)}
+
+
+def account_routing_config(*, include_status: bool = False) -> dict:
+    """有共享配置时以网关文件为准，缺文件时读取面板数据库中的策略。"""
     from . import db
-    db.set_setting('account_routing', current)
+    from .services.filelock import upstream_config_lock
+
+    try:
+        with upstream_config_lock():
+            before, raw = _read_account_routing_file()
+            source = raw.get('account_routing') if before else db.get_setting('account_routing', {})
+            current = _effective_account_routing(source)
+    except AccountRoutingError:
+        raise
+    except Exception as exc:
+        raise AccountRoutingError('账号路由策略读取失败，请检查上游配置和面板设置') from exc
+    if include_status:
+        current['mirrored'] = before is not None
     return current
+
+
+def save_account_routing_config(patch: dict, *, include_status: bool = False) -> dict:
+    """在共享配置锁和数据库写事务内合并补丁。数据库提交失败时只回滚自己的文件。"""
+    from . import db
+    from .services.filelock import upstream_config_lock
+    from .services.tencent import _atomic_write_json, _check_auth_snapshot
+
+    changes = _account_routing_values(patch)
+    path = UPSTREAM_CONFIG
+    mirrored = False
+    rollback = None
+
+    def update(stored: object) -> dict:
+        nonlocal mirrored, rollback
+        before, raw = _read_account_routing_file()
+        mirrored = before is not None
+        source = raw.get('account_routing') if mirrored else stored
+        current = {**_effective_account_routing(source), **changes}
+        if before is None:
+            return current
+        updated = {**raw, 'account_routing': {**(source or {}), **current}}
+        if raw == updated:
+            _check_auth_snapshot(path, before)
+            return current
+        # Go 不接受 NaN/Infinity，即使出现在与路由无关的字段也不能写回。
+        json.dumps(updated, allow_nan=False)
+        _atomic_write_json(path, updated, expected=before)
+        after, confirmed = _read_account_routing_file()
+        if after is None or confirmed != updated:
+            raise AccountRoutingError('上游配置已被其他进程修改，请刷新页面后重新核对')
+        _check_auth_snapshot(path, after)
+        rollback = (raw, after)
+        return current
+
+    with upstream_config_lock():
+        try:
+            current = db.update_setting('account_routing', update, {})
+        except Exception as exc:
+            if rollback is not None:
+                original, written = rollback
+                try:
+                    _atomic_write_json(path, original, expected=written)
+                except Exception as conflict:
+                    raise AccountRoutingError('面板保存失败，上游配置已变化或无法恢复，请核对两端设置') from conflict
+            if isinstance(exc, AccountRoutingError):
+                raise
+            raise AccountRoutingError('账号路由策略保存失败，请检查上游配置、文件权限和面板数据库') from exc
+    if include_status:
+        current = dict(current, mirrored=mirrored, _file_changed=rollback is not None)
+    return current
+
 
 # ── 流量分类出口路由与代理池健康（默认全部向后兼容）──────────────────────
 # 取值全部存面板 settings（key=`proxy_routing`），缺项回落默认值：
