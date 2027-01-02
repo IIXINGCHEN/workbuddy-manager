@@ -26,6 +26,8 @@ class _LocalPoolOptions(BaseModel):
     @model_validator(mode='before')
     @classmethod
     def reject_runtime_state(cls, value: object) -> object:
+        if isinstance(value, dict) and 'local_cache_guard' in value:
+            raise HTTPException(status_code=422, detail='缓存保护状态只能通过专用接口修改')
         if isinstance(value, dict) and 'local_pin_state' in value:
             # 不把请求中的运行状态或同一表单里的 api_key 回显到校验错误。
             raise HTTPException(status_code=422, detail='固定接单的运行状态不能直接修改')

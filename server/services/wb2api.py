@@ -844,6 +844,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
     for a, identity, p, conflict in candidates:
         uid = a['uid']
         a.pop('checkin_at', None)
+        a.pop('cache_guard_paused', None)
         if conflict or (p and matches.get(identity, 0) > 1):
             a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
                      invalid_reason_code='ambiguous_identity',
@@ -959,7 +960,8 @@ def merge_pool_status(accounts: list[dict], status: dict,
             a['credits'] = credits if (
                 type(credits) in (int, float) and 0 <= credits <= 2**53 - 1 and math.isfinite(credits)
             ) else None
-        a['cooling'] = bool(p.get('cooling'))
+        a['cache_guard_paused'] = p.get('cache_guard_paused') is True
+        a['cooling'] = bool(p.get('cooling')) or a['cache_guard_paused']
         # 冷却剩余秒数：上游状态机给的是权威值（可能是它解析出的「上游重置时刻」，
         # 也可能是无时间文案时的有界退避）。展示出来，用户就知道还要等多久，
         # 而不是只看到一个「冷却中」干等。

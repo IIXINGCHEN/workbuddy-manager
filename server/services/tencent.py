@@ -26,7 +26,7 @@ import httpx
 
 from .. import config
 from ..logsafe import redact_log_text
-from . import checkinstatus, resourcesummary, spendbalance, spendguard, streamdecode, upstreamerrors
+from . import cacheguard, checkinstatus, resourcesummary, spendbalance, spendguard, streamdecode, upstreamerrors
 from .realm import (
     CN,
     GLOBAL,
@@ -3546,6 +3546,7 @@ def build_chat_headers_for_account(
 def aggregate_chat_sse(
     raw_sse: bytes,
     fallback_model: str = '',
+    *, cache_observation: cacheguard.Observation | None = None,
 ) -> tuple[dict | None, dict | None]:
     """将腾讯对话接口返回的 SSE 字节流聚合为标准 OpenAI 非流式 `chat.completion` 对象。
 
@@ -3599,6 +3600,8 @@ def aggregate_chat_sse(
             created = event['created']
         if isinstance(event.get('model'), str) and event['model']:
             model = event['model']
+        if cache_observation:
+            cache_observation.frame(event)
         if isinstance(event.get('usage'), dict):
             usage.update(event['usage'])
 
@@ -3662,6 +3665,8 @@ def aggregate_chat_sse(
     if valid_frames == 0:
         return None, {'code': 'empty_stream', 'message': '上游流为空（未收到有效数据帧）', 'raw': text[:500]}
 
+    if cache_observation:
+        cache_observation.complete(events.done)
     message: dict = {
         'role': 'assistant',
         'content': ''.join(content_parts) if content_parts or not tool_by_idx else None,

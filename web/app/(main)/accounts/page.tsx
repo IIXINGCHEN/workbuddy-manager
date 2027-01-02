@@ -111,6 +111,7 @@ import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsB
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {CreditBalanceDetails} from '@/components/common/accounts/CreditBalanceDetails';
 import {AccountInviteButton} from '@/components/common/accounts/AccountInviteButton';
+import {CacheGuardButton} from '@/components/common/accounts/CacheGuardButton';
 import {CheckinStatusButton} from '@/components/common/accounts/CheckinStatusButton';
 import {OfficialUsageButton} from '@/components/common/accounts/OfficialUsageButton';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
@@ -1380,7 +1381,7 @@ export default function AccountsPage() {
       // 只能反复刷新碰运气。剩余时间是上游状态机给的权威值。
       const until = manualCoolingUntil(a);
       const secs = Math.max(a.cool_remaining_sec ?? 0, until ? Math.ceil((until - Date.now()) / 1000) : 0);
-      const left = typeof secs === 'number' && secs > 0 ? fmtRemain(secs) : '';
+      const left = !a.cache_guard_paused && typeof secs === 'number' && secs > 0 ? fmtRemain(secs) : '';
       // 按**原因**分组展示：上游两类条目的含义完全不同，混在一起会误导——
       //   6004  → 这个模型被限流了（等一会儿就好）
       //   11102 → 这个账号根本没有这个模型（等多久都不会好，该换模型）
@@ -1784,7 +1785,7 @@ export default function AccountsPage() {
         : restricted ? disabledHint(a) : t(availabilityTitleKey('needsRelogin', a) ?? 'accounts.badgeNeedsReloginTitle')
       : stopped ? t('accounts.enableTitle') : t(protectedHold ? 'accounts.manualStopTitle' : 'accounts.disableTitle');
     const hasClearableState =
-      a.cooling === true ||
+      (a.cooling === true && !a.cache_guard_paused) ||
       rateLimitedModels(a).length > 0 ||
       timedHold;
     // 手机卡片宽度只有 260–300px，必须换行（否则最右侧的停用/删除被裁掉）。
@@ -2338,6 +2339,11 @@ export default function AccountsPage() {
               <Plus className="h-3.5 w-3.5" />
               {t('accounts.groupAdd')}
             </Button>
+          )}
+          {isAdmin && (
+            <CacheGuardButton key={groupId ?? 0} upstreamId={groupId} onChange={reloadAll}
+                              groupName={groupId == null ? t('accounts.groupDefault') : groupInfo?.name || String(groupId)}
+                              paused={merged.filter((a) => a.cache_guard_paused && !a.poolUnknown).length} />
           )}
           {isAdmin && groupId != null && (
             <ConfirmDialog

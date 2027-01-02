@@ -17,6 +17,7 @@ export interface Account {
   /** 本面板记录的添加时间（Unix 秒）；旧账号/直接拷贝的文件可能未知。 */
   added_at?: number | null;
   refresh_risk?: RefreshRisk | null;
+  cache_guard_paused?: boolean;
   proxy?: string;
   /**
    * 手写权重（issue #187）：上游选号的**乘数**，默认 1；0 = 未设置（等价 1）。

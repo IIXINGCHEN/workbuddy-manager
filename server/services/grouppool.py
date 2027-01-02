@@ -48,6 +48,7 @@ from . import (accountrouting, credits as creditsvc, egress, grouppin, realm as 
                streamdecode, tencent, upstreamerrors, wb2api)
 from .creditreserve import conflicted_uids, load_account_json, validate_credit_reserve
 from .filelock import file_lock
+from . import cacheguard
 
 logger = logging.getLogger('workbuddy.grouppool')
 
@@ -2239,10 +2240,23 @@ def _draining(gkey: str, realm: str, owner: dict | None) -> bool:
 def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
                        model: str, policy: accountrouting.Policy) -> tuple[list[dict], _GroupResponse | None]:
     """先按组、版本确定唯一归属，再进行限流、余额和认证检查。服务端拒绝不改变绑定。"""
-    if group.get('local_single_account') is not True:
-        return policy.permitted(accounts, realm), None
     from . import accountrisk
     try:
+        guard = cacheguard.read(group)
+        held = {a['uid'] for a in accounts if guard.paused(a)}
+        if group.get('local_single_account') is not True:
+            # 先按完整版本选层。不能因保护移除了最高层，导致 fail_closed 意外降级。
+            if realm:
+                accounts = policy.permitted(accounts, realm)
+            elif policy.failover == 'fail_closed':
+                accounts = [a for r in ('cn', 'global') for a in policy.permitted(accounts, r)]
+            if not held:
+                return accounts, None
+            allowed = [a for a in accounts if a['uid'] not in held]
+            if any(not realm or a['realm'] == realm for a in accounts) and not any(
+                    not realm or a['realm'] == realm for a in allowed):
+                return [], _unavailable('paused')
+            return allowed, None
         scoped = [a for a in accounts if a['realm'] == realm]
         with _lock:
             snap = grouppin.read(grouppin.scope(group))
@@ -2257,6 +2271,8 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
                 # 固定接单不能因为切层而自动换绑。显式禁止降级时等管理员交接。
                 if owner not in policy.permitted(scoped, realm):
                     return [], _unavailable('unavailable')
+                if owner['uid'] in held:
+                    return [], _unavailable('paused')
                 # 仅请求准入时迁移文件名摘要，保留登录代次、撤销和所有等待。
                 file_id = grouppin.digest(owner['file'])
                 if file_id != record['file']:
@@ -2264,7 +2280,7 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
                     snap.replace(realm, record)
                 _attach_pin(gkey, owner, snap, record)
                 return [owner], None
-            paused = set(accountrisk.local_pauses(group['auth_dir']))
+            paused = held | set(accountrisk.local_pauses(group['auth_dir']))
             now = time.time()
             scoped, conflicts = _initial_pin_files(scoped, now)
             scoped = policy.permitted(scoped, realm)
@@ -2293,11 +2309,12 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
             _save_pin(rt)
             return [owner], None
     except grouppin.READ_ERRORS as exc:
-        logger.warning('分组固定接单状态不可用 group=%s error=%s', group.get('id'), type(exc).__name__)
+        logger.warning('分组接单状态不可用 group=%s error=%s', group.get('id'), type(exc).__name__)
         return [], _unavailable('unavailable')
 
 
-def _can_dispatch(group: dict, gkey: str, attempt: _Attempt, model: str = '') -> bool:
+def _can_dispatch(group: dict, gkey: str, attempt: _Attempt, model: str = '', *,
+                  cache_state: cacheguard.Snapshot | None = None) -> bool:
     """额度核验可能跨越重登、停用、改绑或切换调度模式。出站前再核对一次。"""
     acct = attempt.account
     if not attempt.matches_file():
@@ -2307,6 +2324,8 @@ def _can_dispatch(group: dict, gkey: str, attempt: _Attempt, model: str = '') ->
         if rt.login_generation is not attempt.generation or not rt.healthy_for_model(time.time(), model):
             return False
         try:
+            if (cache_state or cacheguard.read(group)).paused(acct):
+                return False
             if group.get('local_single_account') is True:
                 snap = grouppin.read(grouppin.scope(group))
                 record = snap.records.get(acct['realm'])
@@ -2450,7 +2469,13 @@ class GroupPoolClient:
                 raise _DispatchStopped(_unavailable('paused', label))
             if model and (busy := _model_busy(gkey, acct['realm'], model)):
                 raise _DispatchStopped(busy)
-            if not _can_dispatch(self.upstream, gkey, attempt, model):
+            try:
+                cache_state = cacheguard.read(self.upstream)
+            except grouppin.READ_ERRORS:
+                raise _DispatchStopped(_unavailable('unavailable', label))
+            if cache_state.paused(acct):
+                raise _DispatchStopped(_unavailable('paused', label))
+            if not _can_dispatch(self.upstream, gkey, attempt, model, cache_state=cache_state):
                 raise _DispatchStopped(_auth_error('account_changed', label))
             if 0 < acct['expires_at'] <= time.time():
                 raise _DispatchStopped(_auth_error('token_expired', label))
@@ -2687,8 +2712,15 @@ class GroupPoolClient:
             # 等待预检期间，另一个请求可能刚收到此模型的等待指令。
             if busy := _model_busy(gkey, acct['realm'], bare_model):
                 return {'kind': 'no_retry', 'response': busy}
-            if not _can_dispatch(self.upstream, gkey, attempt, bare_model):
+            try:
+                cache_state = cacheguard.read(self.upstream)
+            except grouppin.READ_ERRORS:
+                return {'kind': 'no_retry', 'response': _unavailable('unavailable', label)}
+            if cache_state.paused(acct):
+                return {'kind': 'no_retry', 'response': _unavailable('paused', label)}
+            if not _can_dispatch(self.upstream, gkey, attempt, bare_model, cache_state=cache_state):
                 return {'kind': 'no_retry', 'response': _auth_error('account_changed', label)}
+            observation = cache_state.start(acct)
             path = paths[idx]
             url = f'{base}{path}'
 
@@ -2740,7 +2772,8 @@ class GroupPoolClient:
                     if error := _detect_first_chunk_error(text):
                         return failed(_first_event_failure(gkey, uid, bare_model, *error, path, label,
                                                            headers=resp.headers, attempt=attempt))
-                completion, stream_err = tencent.aggregate_chat_sse(raw, fallback_model=requested_model)
+                completion, stream_err = tencent.aggregate_chat_sse(
+                    raw, fallback_model=requested_model, cache_observation=observation)
                 if stream_err is not None:
                     s_code = stream_err.get('code')
                     s_raw = str(stream_err.get('raw') or stream_err.get('message') or '')
@@ -2836,12 +2869,12 @@ class GroupPoolClient:
             async def _stream_bytes() -> AsyncIterator[bytes]:
                 # 只透传上游 chunk：网关的 SSE 不变量禁止自造 `[DONE]` 帧
                 # （自造帧会引入重编码/兼容风险，客户端应按 EOF 收尾）。
-                observer = _StreamErrorObserver()
+                observer = _StreamErrorObserver(observation)
 
                 def observe(chunk: bytes, *, eof: bool = False) -> None:
                     if out_resp.wb_stream_error or observer.events.done:
                         return
-                    event = observer.feed(chunk)
+                    event = observer.feed(chunk, eof=eof)
                     if event is None:
                         # Messages / Responses 在 [DONE] 所在块就停止读取，须在交付前
                         # 登记一次。没有结束帧时只有自然 EOF 才算成功，取消不算。
@@ -3045,9 +3078,9 @@ class GroupPoolClient:
         if self.upstream.get('local_single_account') is True:
             realm = realm or ('cn' if any(a['realm'] == 'cn' for a in accounts) else 'global')
             realms = (realm,)
-            accounts, failure = _pinned_candidates(self.upstream, gkey, accounts, realm, '', policy)
-            if failure is not None:
-                return failure
+        accounts, failure = _pinned_candidates(self.upstream, gkey, accounts, realm, '', policy)
+        if failure is not None:
+            return failure
 
         q = str(body.get('query') or '').strip()
         for dom in body.get('blocked_domains') or []:
@@ -3316,12 +3349,13 @@ async def _read_initial_data(chunks: AsyncIterator[bytes]) -> bytes:
 
 class _StreamErrorObserver:
     """旁路观察完整 SSE 行。心跳不延迟，遇到超长行时放弃本行，避免无界缓存。"""
-    def __init__(self) -> None:
+    def __init__(self, observation: cacheguard.Observation | None = None) -> None:
+        self.observation = observation
         self.pending = bytearray()
         self.skip = False
         self.events = streamdecode.SSEEvents(65536)
 
-    def feed(self, chunk: bytes) -> tuple[object, str, str] | None:
+    def feed(self, chunk: bytes, *, eof: bool = False) -> tuple[object, str, str] | None:
         offset = 0
         while offset < len(chunk):
             end = chunk.find(b'\n', offset)
@@ -3334,8 +3368,12 @@ class _StreamErrorObserver:
                 break
             offset = end + 1
             if self.skip:
+                if self.observation:
+                    self.observation.incomplete = True
                 self.events.clear()
             elif self.events.overflow:
+                if self.observation:
+                    self.observation.incomplete = True
                 # 旁路观察的上限低于透传上限。仅跳过超长的多行事件，
                 # 从下一个事件恢复，避免漏掉之后的错误或 [DONE]。
                 if not self.pending.strip():
@@ -3344,8 +3382,13 @@ class _StreamErrorObserver:
                 if error := _event_error(*parsed):
                     self.pending.clear()
                     return error
+                if self.observation:
+                    self.observation.frame(parsed[0])
             self.pending.clear()
             self.skip = False
+        if self.observation and (self.events.done or eof):
+            self.observation.complete(self.events.done)
+            self.observation = None
         return None
 
 
@@ -3455,6 +3498,8 @@ def group_pool_status(upstream: dict) -> dict:
     accounts = _load_group_accounts(Path(auth_dir_raw), ambiguous=ambiguous)
     inactive = _inactive_accounts(Path(auth_dir_raw))
     pauses = accountrisk.local_pauses(auth_dir_raw)
+    guard = cacheguard.read(upstream)
+    held = {a['uid'] for a in accounts if guard.paused(a)}
     gkey = _group_key(upstream)
     now = time.time()
 
@@ -3487,8 +3532,9 @@ def group_pool_status(upstream: dict) -> dict:
                 pins = _restore_pins(upstream, accounts + inactive, ambiguous=ambiguous)
             except grouppin.READ_ERRORS:
                 pins = {'cn': None, 'global': None}
+            waits = {**pauses, **{uid: {'needs_review': True} for uid in held}}
             for realm in ('cn', 'global'):
-                single[realm] = _pin_status(gkey, realm, pins, accounts, pauses, now, policy)
+                single[realm] = _pin_status(gkey, realm, pins, accounts, waits, now, policy)
             # 余额按 UID 归属。已绑定的只认原文件，其他身份沿用首次接单的判据。
             owners = {a['uid']: a for a in pins.values() if a}
             accounts = [a for a in accounts if a['uid'] not in ambiguous and owners.get(a['uid'], a) is a]
@@ -3511,7 +3557,7 @@ def group_pool_status(upstream: dict) -> dict:
             risk = pauses.get(uid)
             cool_until = max(rt.auth_until, rt.cool_until, risk['until'] if risk else 0)
             expired = (0 < acct['expires_at'] <= now and not acct['refresh_token']) or rt.renewal_blocked(acct)
-            is_cooling = cool_until > now or risk is not None or expired
+            is_cooling = cool_until > now or risk is not None or expired or uid in held
             cool_rem = max(0, math.ceil(cool_until - now))
             rate_models = [
                 {'model': m, 'reason': reason, 'remaining_sec': max(0, math.ceil(until - now)),
@@ -3540,12 +3586,13 @@ def group_pool_status(upstream: dict) -> dict:
                 'priority': acct['priority'],
                 'credit_reserve': reserve,
                 'refresh_risk': risk,
+                'cache_guard_paused': uid in held,
                 'refresh_succeeded_at': acct.get('refresh_succeeded_at', 0),
                 'cooling': is_cooling,
                 'cool_reason': (upstreamerrors.AUTH_REASONS[rt.auth_failure] if rt.auth_until > now
                                 else upstreamerrors.AUTH_REASONS['token_expired'] if expired
                                 else rt.cool_reason if rt.cool_until > now else ''),
-                'cool_remaining_sec': cool_rem or None,
+                'cool_remaining_sec': None if uid in held else cool_rem or None,
                 'rate_limited_models': rate_models,
                 'disabled': is_dis,
                 'disabled_reason': rt.disabled_reason,
