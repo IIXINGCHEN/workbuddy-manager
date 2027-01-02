@@ -2781,15 +2781,31 @@ def _credit_risk_pause(account: dict) -> bool:
         return True
 
 
-def _skip_auto_credits(account: dict) -> bool:
-    """只读余额允许有效的临时手动冷却。一般停用、额度排队和认证风险仍须跳过。"""
+def _skip_auto_credits(account: dict, *, after_checkin: bool = False) -> bool:
+    """仅临时冷却和已核实的签到补账可例外查分，认证和系统禁用始终优先。"""
     return bool(
         account.get('disabled_by_panel') or account.get('disabled')
-        or (account.get('manual_disabled') and not wb2api.manual_cooling_active(account))
+        or (account.get('manual_disabled') and not after_checkin and not wb2api.manual_cooling_active(account))
         or account.get('is_expired') or account.get('needs_relogin') or account.get('invalid_reason')
         or account.get('auth_status') in ('token_expired', 'token_revoked', 'session_dead',
                                           'auth_rejected', 'account_restricted')
     )
+
+
+def _pending_manual_checkins(accounts: list[dict], directory: Path) -> dict[str, int]:
+    """#643 网关手动停用只摘流量。仅在本组、本次登录的签到后补查一次真实账单。"""
+    # merge_pool_status 已核对网关回执的完整性、版本、企业和登录代次。
+    # 无回执的旧网关、排队和手动冷却继续沿用原策略，不用调度余额推测收入。
+    today, now = _today_start(), int(time.time())
+    receipts = [
+        a for a in accounts
+        if a.get('in_pool') and a.get('manual_disabled') and a.get('checkin_supported') and not a.get('skip_tasks')
+        and type(a.get('checkin_at')) is int and today <= a['checkin_at'] <= now
+        and a.get('refresh_succeeded_at', 0) <= a['checkin_at']
+        and not a.get('manual_reason', '').startswith((creditqueue._PREFIX, wb2api._MANUAL_COOLING_PREFIX))
+        and not _skip_auto_credits(a, after_checkin=True) and not _credit_risk_pause(a)
+    ]
+    return creditsvc.pending_checkin_balances(receipts, directory)
 
 
 def _credit_sources(accounts: list[dict]) -> list[dict]:
@@ -2865,14 +2881,24 @@ async def refresh_all_credits(
     if group and not force and not group.get('enabled', True):
         accounts = []
     accounts = [a for a in accounts if not a.get('realm_unavailable') and routable_realm(a) is not None]
+    stopped = set()
     if accounts and group:
         status = (grouppool.group_pool_status(group) if upstreamsvc.uses_local_group_pool(group)
                   else await accountrisk.batch_status(group))
+        if not force:
+            stopped = {str(p.get('uid')) for p in status.get('accounts') or []
+                       if isinstance(p, dict) and p.get('manual_disabled')}
         wb2api.merge_pool_status(accounts, status, base_dir, session_dead=creditsvc.session_dead_uids(base_dir))
     accounts = _credit_sources([a for a in accounts if not a.get('realm_unavailable')])
+    checkins = {} if force else _pending_manual_checkins(accounts, base_dir)
     skipped = count - len(accounts)
     sem = asyncio.Semaphore(config.CREDITS_CONCURRENCY)
     credit_meta: dict[str, dict] = {}
+
+    def skip_credits(acc: dict) -> bool:
+        # 热加载中的旧登录不会合并停用位和回执，不能由此退回普通账号的自动查分。
+        return ((not acc.get('in_pool') and acc['uid'] in stopped)
+                or _skip_auto_credits(acc, after_checkin=acc['uid'] in checkins))
 
     async def one(
         acc: dict,
@@ -2890,7 +2916,16 @@ async def refresh_all_credits(
             auth['_risk_cached'] = True
             if not force:
                 auth['_auto_credits'] = True
-                auth['_skip_credits'] = _skip_auto_credits(acc)
+                done = checkins.get(acc['uid'])
+                if done:
+                    refreshed = wb2api.account_expiry(raw.get('refresh_succeeded_at'))
+                    if (not revision or revision != acc.get('account_revision') or raw.get('skip_tasks') is True
+                            or auth['enterprise_id'] or refreshed != acc.get('refresh_succeeded_at')):
+                        return acc['uid'], False, None, '账号信息已变更，请刷新列表', False, None, [], ''
+                    # 签到前的 60 秒缓存不能替代新查账。仍遵守自动退避、服务端等待和并发合并。
+                    auth['_credit_after'] = done
+                    auth['_ledger_only'] = True
+                auth['_skip_credits'] = skip_credits(acc)
             if _credit_risk_pause(acc):
                 return acc['uid'], False, None, '账号已保护性暂停，请检查账号预警', False, None, [], revision
             if not force and (acc.get('disabled_by_panel') or acc.get('auth_status')):
@@ -2935,7 +2970,7 @@ async def refresh_all_credits(
                     not force and revision and revision == acc.get('account_revision')
                     and acc.get('auth_status') == 'account_restricted'):
                 meta[uid]['auth_status'] = 'account_restricted'
-            if not force and (_skip_auto_credits(acc) or _credit_risk_pause(acc)):
+            if not force and (skip_credits(acc) or _credit_risk_pause(acc)):
                 skipped += 1
                 continue
             failed.append(f'{uid[:12]}: {message}')

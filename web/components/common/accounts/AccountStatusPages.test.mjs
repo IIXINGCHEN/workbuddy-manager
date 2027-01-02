@@ -102,7 +102,7 @@ async function mount(t, page, services) {
       errText: e => e.message, upstreamApi: {status: services.status},
       modelApi: {catalog: async () => ({models: [{id: 'model-A'}]})},
       upstreamsApi: {list: async () => ({items: services.groups ?? []})},
-      statsApi: {summary: async () => ({}), daily: async () => [], creditsFlow: async () => ({})},
+      statsApi: {summary: async () => ({}), daily: async () => [], creditsFlow: services.creditsFlow ?? (async () => ({}))},
     },
     '@/components/common/accounts/AddAccountDialog': {
       AddAccountDialog: ({open, target, onSuccess}) => open
@@ -206,6 +206,40 @@ test('dashboard does not expose remote status errors or count disconnected balan
   assert.match(document.body.textContent, /accounts.upstreamTimeout/);
   assert.doesNotMatch(document.body.textContent, /private-message|accounts.badgeOnline/);
   assert.match(document.querySelector('[data-stat="dashboard.availableCredits"]').textContent, /^0/);
+});
+
+test('dashboard refreshes income after a delayed manual-stop checkin bill without counting it as available', async t => {
+  const stopped = {...account, manual_disabled: true};
+  const bill = Promise.withResolvers();
+  let reads = 0, income = 0, bills = 0;
+  const heartbeat = await mount(t, 'dashboard', {
+    groups: [{id: null, is_default: true, name: 'Default', auth_dir: '/main'}],
+    list: async () => ({accounts: [stopped]}),
+    status: async () => ({...status, accounts: [{...status.accounts[0], manual_disabled: true}]}),
+    credits: async force => {
+      assert.equal(force, false);
+      bills++;
+      return income === 0 ? bill.promise : credit(122);
+    },
+    creditsFlow: async () => {
+      reads++;
+      return {total: {income, expense: 0, net: income}, daily: []};
+    },
+  });
+  const tile = () => document.querySelector('[title="dashboard.creditsIncomeTip"]').textContent;
+  assert.match(tile(), /\+0$/);
+  const initial = [reads, bills];
+  await act(async () => {
+    income = 100;
+    const result = credit(122);
+    result.meta[account.uid].income_recorded = true;
+    bill.resolve(result);
+  });
+  assert.match(tile(), /\+100$/);
+  assert.deepEqual([reads, bills], [initial[0] + 1, initial[1]]);
+  assert.match(document.querySelector('[data-stat="dashboard.availableCredits"]').textContent, /^0/);
+  await heartbeat();
+  assert.deepEqual([reads, bills], [initial[0] + 2, initial[1] + 1]);
 });
 const statusButton = () => document.querySelector('tbody [title="checkinStatus.query"]');
 const inspect = () => act(async () => statusButton().click());

@@ -1328,6 +1328,8 @@ export interface CreditBreakdown {
 /** 积分查询来源：实时查询 or 命中 60 秒缓存 */
 export interface CreditsMeta {
   credit_query_failed?: boolean;
+  /** 本次查账写入了收入流水。缓存命中时不重复通知。 */
+  income_recorded?: boolean;
   credit_breakdown?: CreditBreakdown;
   credit_checked_at?: number;
   account_revision?: string;
