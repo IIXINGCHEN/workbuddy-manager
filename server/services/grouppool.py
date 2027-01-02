@@ -108,8 +108,9 @@ class _AccountRuntime:
     cool_reason: str = ''
     # 无明确等待时的连续限流退避计数（按模型隔离；账号级另计，成功/有显式重置时间清零）。
     rate_streak: int = 0
-    model_rate_streaks: dict[str, int] = field(default_factory=dict)
     rate_until: float = 0.0
+    model_rate_streaks: dict[str, int] = field(default_factory=dict)
+    model_rate_until: dict[str, float] = field(default_factory=dict)
     # 登录可撤销临时认证等待，不能撤销服务器要求的等待。
     auth_until: float = 0.0
     auth_failure: str = ''
@@ -176,10 +177,13 @@ _model_busy_until: dict[tuple[str, str, str], float] = {}
 # start_persistence() 开启；测试不调用时不会读写 config.DB_PATH。
 _persist_enabled = False
 _persist_dirty: set[str] = set()
+# 上次读取或成功提交的本进程快照。只有本进程实际改变的字段可参与合并。
+_persist_baseline: dict[str, dict[str, dict]] = {}
 _persist_thread: threading.Thread | None = None
 _persist_stop = threading.Event()
 _persist_wake = threading.Event()
 _flush_lock = threading.Lock()
+_lifecycle_lock = threading.Lock()
 
 
 def reset_state() -> None:
@@ -190,26 +194,47 @@ def reset_state() -> None:
         _sticky_by_group.clear()
         _model_busy_until.clear()
         _persist_dirty.clear()
+        _persist_baseline.clear()
 
 
-def forget_account(upstream: dict | None, uid: str) -> None:
-    """账号被删除/移出分组后清掉内存与持久化冷却状态（不碰默认上游）。"""
-    if not isinstance(upstream, dict):
+def forget_removed_accounts(upstream: dict, *uids: str) -> None:
+    """批量操作只扫描一次目录。其它同 UID 副本（包括停用文件）仍须遵守等待。"""
+    if not upstreamsvc.uses_local_group_pool(upstream):
         return
-    clean_uid = _valid_uid_key(uid)
-    if not clean_uid:
+    known = _known_group_uids(Path(upstream['auth_dir']))
+    if known is not None:
+        removed = [uid for uid in uids if uid and uid.strip() not in known]
+        if removed:
+            forget_account(upstream, *removed)
+
+
+def forget_account(upstream: dict | None, uid: str, *other_uids: str) -> None:
+    """账号被删除/移出分组后清掉内存与持久化冷却状态（不碰默认上游）。"""
+    removed = {clean for item in (uid, *other_uids) if (clean := _valid_uid_key(item))}
+    if not isinstance(upstream, dict) or not removed:
         return
     gkey = _group_key(upstream)
-    with _lock:
-        bucket = _runtime_by_group.get(gkey)
-        if bucket is not None:
-            bucket.pop(clean_uid, None)
-        sticky = _sticky_by_group.get(gkey)
-        if sticky:
-            for key in [k for k, (bound_uid, _) in sticky.items() if bound_uid == clean_uid]:
+
+    def remove_accounts(payload):
+        if (not isinstance(payload, dict) or payload.get('version') != _PERSIST_VERSION
+                or payload.get('group_key') != gkey or not isinstance(payload.get('accounts'), dict)):
+            return payload
+        return {**payload, 'accounts': {k: v for k, v in payload['accounts'].items() if k not in removed}}
+
+    # 与批量落盘串行，避免删除之后又写回先前的快照。数据库操作期间不持选号锁。
+    with _flush_lock:
+        with _lock:
+            for uid in removed:
+                _runtime_by_group.get(gkey, {}).pop(uid, None)
+                _persist_baseline.get(gkey, {}).pop(uid, None)
+            sticky = _sticky_by_group.get(gkey, {})
+            for key in [k for k, (uid, _) in sticky.items() if uid in removed]:
                 sticky.pop(key, None)
-        _mark_dirty(gkey)
-    _delete_account_from_persisted(gkey, clean_uid)
+            _mark_dirty(gkey)
+        try:
+            db.update_setting(_persist_key_for(gkey), remove_accounts)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('更新分组池持久化状态失败 group=%s: %s', gkey[:32], exc)
 
 
 def forget_group(upstream: dict | None) -> None:
@@ -217,45 +242,18 @@ def forget_group(upstream: dict | None) -> None:
     if not isinstance(upstream, dict):
         return
     gkey = _group_key(upstream)
-    with _lock:
-        _runtime_by_group.pop(gkey, None)
-        _sticky_by_group.pop(gkey, None)
-        # Do not let a queued snapshot recreate a group after its persisted
-        # record has been explicitly deleted.
-        _persist_dirty.discard(gkey)
-    _delete_persisted_group(gkey)
-
-
-def _delete_persisted_group(gkey: str) -> None:
-    # Serialize deletion with the background flush so a stale snapshot cannot
-    # recreate a group after it has been removed.
-    try:
-        with _flush_lock:
+    with _flush_lock:
+        with _lock:
+            _runtime_by_group.pop(gkey, None)
+            _sticky_by_group.pop(gkey, None)
+            for key in [k for k in _model_busy_until if k[0] == gkey]:
+                del _model_busy_until[key]
+            _persist_baseline.pop(gkey, None)
+            _persist_dirty.discard(gkey)
+        try:
             db.delete_setting(_persist_key_for(gkey))
-    except Exception as exc:  # noqa: BLE001 —— 清理失败不影响请求
-        logger.warning('删除分组池持久化状态失败 group=%s: %s', gkey[:32], exc)
-
-
-def _delete_account_from_persisted(gkey: str, uid: str) -> None:
-    key = _persist_key_for(gkey)
-    try:
-        with _flush_lock:
-            def remove_account(payload):
-                if not isinstance(payload, dict) or payload.get('version') != _PERSIST_VERSION:
-                    return payload
-                if payload.get('group_key') != gkey:
-                    return payload
-                accounts = payload.get('accounts')
-                if not isinstance(accounts, dict) or uid not in accounts:
-                    return payload
-                updated = dict(payload)
-                remaining = dict(accounts)
-                remaining.pop(uid, None)
-                updated['accounts'] = remaining
-                return updated
-            db.update_setting(key, remove_account)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning('更新分组池持久化状态失败 group=%s: %s', gkey[:32], exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('删除分组池持久化状态失败 group=%s: %s', gkey[:32], exc)
 
 
 def _persist_key_for(gkey: str) -> str:
@@ -291,10 +289,8 @@ def _valid_cool_reason(value: object) -> str:
         return ''
     if reason in _COOL_REASON_EXACT:
         return reason
-    if reason.startswith('upstream '):
-        code = reason[len('upstream '):]
-        if code and len(code) <= 32 and all(c.isalnum() or c in '._-' for c in code):
-            return reason
+    if re.fullmatch(r'upstream [0-9]{1,3}', reason):
+        return reason
     return ''
 
 
@@ -311,56 +307,47 @@ def _valid_model_name(value: object) -> str:
     if not isinstance(value, str):
         return ''
     model = value.strip()
-    if not model or len(model) > 200 or any(ord(c) < 32 for c in model):
+    if not re.fullmatch(r'[\w.:/+-]{1,200}', model):
         return ''
     return model
 
 
-def _latest_rate_deadline(rt: _AccountRuntime) -> float:
-    """最近一次 429/6004 限流的截止（含已过期，用于退避计数 1h 墓碑判定）。"""
-    latest = rt.cool_until if rt.cool_reason == '429 rate limit' else 0.0
-    for until, reason in rt.model_blocks.values():
-        if reason == _MODEL_RATE_REASON and until > latest:
-            latest = until
-    return latest
+def _backoff(streak: object, until: object, now: float) -> tuple[int, float] | None:
+    """退避在各自冷却结束后再保留一小时；过期记录不参与选号。"""
+    deadline = _valid_timestamp(until, now)
+    if type(streak) is int and streak > 0 and deadline and now - deadline <= _RATE_STREAK_RETENTION:
+        return min(streak, 8), deadline
+    return None
+
+
+def _model_priority(block: tuple[float, str]) -> tuple[bool, float]:
+    # 11102 是可清除的负缓存。只要 6004 仍生效，探测成功也不可解除等待。
+    return block[1] == _MODEL_RATE_REASON, block[0]
 
 
 def _snapshot_group_locked(gkey: str, now: float) -> dict[str, dict]:
-    """把内存运行时状态压缩成可持久化的冷却记录（调用方持 _lock）。"""
-    out: dict[str, dict] = {}
+    """只导出冷却和退避字段，复用读取时的校验。调用方持 _lock。"""
+    out = {}
     for uid, rt in _runtime_by_group.get(gkey, {}).items():
         clean_uid = _valid_uid_key(uid)
         if not clean_uid:
             continue
-        rec: dict[str, object] = {}
-        if rt.cool_until > now:
-            reason = _valid_cool_reason(rt.cool_reason)
-            until = _valid_timestamp(rt.cool_until, now)
-            if reason and until > now and reason not in _PERSIST_EXCLUDED_REASONS:
-                rec['cool_until'] = until
-                rec['cool_reason'] = reason
-        blocks: dict[str, list] = {}
-        for model, block in rt.model_blocks.items():
-            if not isinstance(block, (tuple, list)) or len(block) != 2:
-                continue
-            clean_model = _valid_model_name(model)
-            until = _valid_timestamp(block[0], now)
-            reason = block[1] if isinstance(block[1], str) else ''
-            if clean_model and until > now and reason in _MODEL_BLOCK_REASONS:
-                blocks[clean_model] = [until, reason]
-        if blocks:
-            rec['model_blocks'] = blocks
-        streak = 0
-        try:
-            streak = max(0, min(8, int(rt.rate_streak)))
-        except (AttributeError, TypeError, ValueError):
-            streak = 0
-        rate_until = _valid_timestamp(getattr(rt, 'rate_until', 0.0), now)
-        if rate_until <= 0:
-            rate_until = _valid_timestamp(_latest_rate_deadline(rt), now)
-        if streak > 0 and rate_until > 0 and now - rate_until <= _RATE_STREAK_RETENTION:
-            rec['rate_streak'] = streak
-            rec['rate_until'] = rate_until
+        for model, deadline in list(rt.model_rate_until.items()):
+            if now - deadline > _RATE_STREAK_RETENTION:
+                rt.model_rate_until.pop(model)
+                rt.model_rate_streaks.pop(model, None)
+        for model, (until, _) in list(rt.model_blocks.items()):
+            if until <= now:
+                rt.model_blocks.pop(model)
+        rec = _decode_persisted_account({
+            'cool_until': rt.cool_until,
+            'cool_reason': rt.cool_reason,
+            'model_blocks': rt.model_blocks,
+            'rate_streak': rt.rate_streak,
+            'rate_until': rt.rate_until,
+            'model_rate_streaks': {m: (n, rt.model_rate_until.get(m))
+                                   for m, n in rt.model_rate_streaks.items()},
+        }, now)
         if rec:
             out[clean_uid] = rec
     return out
@@ -375,6 +362,7 @@ def _known_group_uids(auth_dir: Path) -> set[str] | None:
     try:
         if not auth_dir.is_dir():
             return None
+        stamp = auth_dir.stat().st_mtime_ns
         entries = list(auth_dir.iterdir())
     except (OSError, ValueError):
         return None
@@ -391,24 +379,26 @@ def _known_group_uids(auth_dir: Path) -> set[str] | None:
         if not _VALID_AUTH_FILE_RE.match(name):
             continue
         try:
-            raw = json.loads(path.read_text(encoding='utf-8'))
+            raw = load_account_json(path.read_text(encoding='utf-8'))
         except Exception:  # noqa: BLE001 —— 不确定：跳过本次裁剪
             return None
         if not isinstance(raw, dict):
             return None
         acct = raw.get('account') if isinstance(raw.get('account'), dict) else {}
         uid = str(acct.get('uid') or raw.get('uid') or '').strip()
-        if uid:
-            known.add(uid)
+        if not _valid_uid_key(uid):
+            return None
+        known.add(uid)
+    try:
+        if auth_dir.stat().st_mtime_ns != stamp:
+            return None
+    except OSError:
+        return None
     return known
 
 
 def _build_persist_payload(gkey: str, snapshot: dict[str, dict], now: float) -> dict:
     auth_dir = _normalize_auth_dir(_auth_dir_from_gkey(gkey))
-    if auth_dir:
-        known = _known_group_uids(Path(auth_dir))
-        if known is not None:
-            snapshot = {uid: rec for uid, rec in snapshot.items() if uid in known}
     gid_raw = gkey.split(':', 1)[0] if ':' in gkey else ''
     try:
         gid: object = int(gid_raw)
@@ -447,14 +437,19 @@ def _decode_persisted_account(value: object, now: float) -> dict | None:
                     blocks[clean_model] = (until, reason)
     if blocks:
         out['model_blocks'] = blocks
-    raw_streak = value.get('rate_streak', 0)
-    streak = 0
-    if isinstance(raw_streak, int) and not isinstance(raw_streak, bool):
-        streak = max(0, min(8, raw_streak))
-    rate_until = _valid_timestamp(value.get('rate_until'), now)
-    if streak > 0 and rate_until > 0 and now - rate_until <= _RATE_STREAK_RETENTION:
-        out['rate_streak'] = streak
-        out['rate_until'] = rate_until
+    rate = _backoff(value.get('rate_streak'), value.get('rate_until'), now)
+    if rate:
+        out['rate_streak'], out['rate_until'] = rate
+    model_rates = {}
+    raw_rates = value.get('model_rate_streaks')
+    if isinstance(raw_rates, dict) and len(raw_rates) <= 2048:
+        for model, pair in raw_rates.items():
+            clean_model = _valid_model_name(model)
+            if clean_model and isinstance(pair, (tuple, list)) and len(pair) == 2:
+                if rate := _backoff(pair[0], pair[1], now):
+                    model_rates[clean_model] = rate
+    if model_rates:
+        out['model_rate_streaks'] = model_rates
     return out or None
 
 
@@ -469,24 +464,30 @@ def _apply_persisted_account(gkey: str, uid: str, decoded: dict, now: float) -> 
         changed = True
     for model, (until, reason) in (decoded.get('model_blocks') or {}).items():
         existing = rt.model_blocks.get(model)
-        if existing is None or until > existing[0]:
+        if (existing is None or existing[0] <= now
+                or _model_priority((until, reason)) > _model_priority(existing)):
             rt.model_blocks[model] = (until, reason)
             changed = True
-    streak = int(decoded.get('rate_streak') or 0)
-    if streak > 0:
-        rate_until = float(decoded.get('rate_until') or 0.0)
-        if rate_until > now - _RATE_STREAK_RETENTION:
-            if streak > getattr(rt, 'rate_streak', 0):
-                rt.rate_streak = streak
-                changed = True
-            if rate_until > getattr(rt, 'rate_until', 0.0):
-                rt.rate_until = rate_until
-                changed = True
+    if 'rate_streak' in decoded:
+        rate = decoded['rate_until'], decoded['rate_streak']
+        if rate > (rt.rate_until, rt.rate_streak):
+            rt.rate_until, rt.rate_streak = rate
+            changed = True
+    for model, (count, deadline) in decoded.get('model_rate_streaks', {}).items():
+        if (deadline, count) > (rt.model_rate_until.get(model, 0), rt.model_rate_streaks.get(model, 0)):
+            rt.model_rate_streaks[model] = count
+            rt.model_rate_until[model] = deadline
+            changed = True
     return changed
 
 
 def load_persisted_group(gkey: str, auth_dir: object = None) -> int:
     """读取某分组持久化冷却状态并合并入内存；任何 DB/格式错误按无状态处理。"""
+    with _flush_lock:
+        return _load_persisted_group(gkey, auth_dir)
+
+
+def _load_persisted_group(gkey: str, auth_dir: object) -> int:
     try:
         payload = db.get_setting(_persist_key_for(gkey))
     except Exception as exc:  # noqa: BLE001 —— 持久化故障不能影响选号/启动
@@ -499,7 +500,8 @@ def load_persisted_group(gkey: str, auth_dir: object = None) -> int:
     expected_dir = _normalize_auth_dir(
         auth_dir if auth_dir is not None else _auth_dir_from_gkey(gkey))
     stored_dir = _normalize_auth_dir(payload.get('auth_dir'))
-    if expected_dir and stored_dir != expected_dir:
+    if (stored_dir != expected_dir
+            or expected_dir != _normalize_auth_dir(_auth_dir_from_gkey(gkey))):
         return 0
     accounts = payload.get('accounts')
     if not isinstance(accounts, dict) or len(accounts) > 5000:
@@ -508,6 +510,7 @@ def load_persisted_group(gkey: str, auth_dir: object = None) -> int:
     known = _known_group_uids(Path(expected_dir)) if expected_dir else None
     applied = 0
     with _lock:
+        baseline = {}
         for raw_uid, raw_rec in accounts.items():
             uid = _valid_uid_key(raw_uid)
             if not uid or (known is not None and uid not in known):
@@ -515,8 +518,10 @@ def load_persisted_group(gkey: str, auth_dir: object = None) -> int:
             decoded = _decode_persisted_account(raw_rec, now)
             if not decoded:
                 continue
+            baseline[uid] = decoded
             if _apply_persisted_account(gkey, uid, decoded, now):
                 applied += 1
+        _persist_baseline[gkey] = baseline
         if accounts:
             _mark_dirty(gkey)
     return applied
@@ -539,108 +544,84 @@ def _prune_persisted_groups(valid_keys: set[str]) -> None:
             logger.warning('清理过期分组池状态失败 key=%s: %s', key[-12:], exc)
 
 
-def _merge_account_record(
-    existing_rec: object, incoming_rec: object, now: float,
-) -> dict | None:
-    """按字段合并同一 uid 的两份持久化记录（取更晚截止/更高退避），避免多 worker 覆盖。"""
-    if incoming_rec is None:
-        return None
-    if existing_rec is None:
-        return _decode_persisted_account(incoming_rec, now)
-    a = _decode_persisted_account(existing_rec, now)
-    b = _decode_persisted_account(incoming_rec, now)
-    if not a and not b:
-        return None
-    merged: dict[str, object] = {}
-    best_until = 0.0
-    best_reason = ''
-    for rec in (a or {}, b or {}):
-        until = float(rec.get('cool_until') or 0.0)
-        reason = str(rec.get('cool_reason') or '')
-        if until > best_until and reason:
-            best_until, best_reason = until, reason
-    if best_until > now and best_reason:
-        merged['cool_until'] = best_until
-        merged['cool_reason'] = best_reason
-    blocks: dict[str, list] = {}
-    for rec in (a or {}, b or {}):
-        for model, (until, reason) in (rec.get('model_blocks') or {}).items():
-            current = blocks.get(model)
-            if current is None or until > current[0]:
-                blocks[model] = [until, reason]
-    if blocks:
-        merged['model_blocks'] = blocks
-    best_rate_until = max(
-        float((a or {}).get('rate_until') or 0.0),
-        float((b or {}).get('rate_until') or 0.0),
-    )
-    best_streak = 0
-    for rec in (a or {}, b or {}):
-        if float(rec.get('rate_until') or 0.0) == best_rate_until:
-            best_streak = max(best_streak, int(rec.get('rate_streak') or 0))
-    if best_streak > 0 and best_rate_until > 0 and now - best_rate_until <= _RATE_STREAK_RETENTION:
-        merged['rate_streak'] = best_streak
-        merged['rate_until'] = best_rate_until
+def _merge_account_record(existing_rec: object, incoming_rec: object, now: float,
+                          baseline: object = None) -> dict | None:
+    """按字段比较上次快照。保留并发写入的等待，允许撤销已观察到的旧计数和 11102。"""
+    old, new, before = (_decode_persisted_account(v, now) or {}
+                        for v in (existing_rec, incoming_rec, baseline))
+
+    def choose(stored, incoming, previous, *, key):
+        # 未改动的本地副本不应覆盖其它进程的变更（包括成功后清除的状态）。
+        if incoming == previous:
+            return stored
+        if stored == previous or not stored:
+            return incoming
+        if not incoming:
+            return stored
+        return max(stored, incoming, key=key)
+
+    merged = {}
+    for at, field, priority in (
+        ('cool_until', 'cool_reason', lambda v: (v[0], v[1] == '14018 credit exhausted')),
+        ('rate_until', 'rate_streak', lambda v: v),
+    ):
+        pair = choose(*((r[at], r[field]) if at in r else None for r in (old, new, before)), key=priority)
+        if pair:
+            merged[at], merged[field] = pair
+    for field, priority in (
+        ('model_blocks', _model_priority), ('model_rate_streaks', lambda v: (v[1], v[0])),
+    ):
+        a, b, c = (r.get(field, {}) for r in (old, new, before))
+        values = {}
+        for model in a.keys() | b.keys():
+            pair = choose(a.get(model), b.get(model), c.get(model), key=priority)
+            if pair:
+                values[model] = pair
+        if values:
+            merged[field] = values
     return merged or None
 
 
-def _merge_persist_payload(existing: object, incoming: dict, now: float) -> dict:
-    """把本进程快照与库中现有快照按 uid 合并后写回（保留其它 worker 的冷却）。"""
-    out = dict(incoming)
-    accounts = dict(incoming.get('accounts') or {})
+def _merge_persist_payload(existing: object, incoming: dict, now: float, *,
+                           baseline: dict | None = None, known: set[str] | None = None) -> dict:
+    """在 SQLite 事务中只合并已校验的数据，不在数据库锁内遍历账号目录。"""
+    old = {}
     if (isinstance(existing, dict) and existing.get('version') == _PERSIST_VERSION
-            and existing.get('group_key') == incoming.get('group_key')):
-        old_accounts = existing.get('accounts')
-        if isinstance(old_accounts, dict):
-            auth_dir = str(incoming.get('auth_dir') or '').strip()
-            known = _known_group_uids(Path(auth_dir)) if auth_dir else None
-            for uid, old_rec in old_accounts.items():
-                clean_uid = _valid_uid_key(uid)
-                if not clean_uid:
-                    continue
-                if (existing.get('auth_dir') and auth_dir
-                        and existing.get('auth_dir') != auth_dir):
-                    continue
-                if clean_uid not in accounts:
-                    if known is not None and clean_uid not in known:
-                        continue
-                    decoded = _decode_persisted_account(old_rec, now)
-                    if decoded:
-                        accounts[clean_uid] = decoded
-                    continue
-                merged = _merge_account_record(old_rec, accounts.get(clean_uid), now)
-                if merged:
-                    accounts[clean_uid] = merged
-                else:
-                    accounts.pop(clean_uid, None)
-    out['accounts'] = accounts
-    return out
+            and existing.get('group_key') == incoming['group_key']
+            and _normalize_auth_dir(existing.get('auth_dir')) == incoming['auth_dir']
+            and isinstance(existing.get('accounts'), dict) and len(existing['accounts']) <= 5000):
+        old = existing['accounts']
+    new = incoming['accounts']
+    accounts = {}
+    for uid in old.keys() | new.keys():
+        if not _valid_uid_key(uid) or (known is not None and uid not in known):
+            continue
+        merged = _merge_account_record(old.get(uid), new.get(uid), now, (baseline or {}).get(uid))
+        if merged:
+            accounts[uid] = merged
+    return {**incoming, 'accounts': accounts}
 
 
 def _flush_dirty() -> None:
     """后台/关闭时批量落盘；任何失败只记录并重新排队，不影响请求。"""
-    if not _persist_enabled:
-        return
     with _flush_lock:
         with _lock:
+            if not _persist_enabled:
+                return
             keys = sorted(_persist_dirty)
             _persist_dirty.clear()
-            now = time.time()
-            snapshots = [(gkey, _snapshot_group_locked(gkey, now)) for gkey in keys]
-        if not snapshots:
-            return
-        for gkey, snapshot in snapshots:
+        for gkey in keys:
             try:
+                with _lock:
+                    now = time.time()
+                    snapshot = _snapshot_group_locked(gkey, now)
+                    baseline = _persist_baseline.get(gkey)
                 payload = _build_persist_payload(gkey, snapshot, now)
-                key = _persist_key_for(gkey)
-                if hasattr(db, 'update_setting'):
-                    db.update_setting(
-                        key,
-                        lambda existing, _payload=payload: _merge_persist_payload(
-                            existing, _payload, now),
-                    )
-                else:
-                    db.set_setting(key, payload)
+                known = _known_group_uids(Path(payload['auth_dir'])) if payload['auth_dir'] else None
+                db.update_setting(_persist_key_for(gkey), lambda existing: _merge_persist_payload(
+                    existing, payload, now, baseline=baseline, known=known))
+                with _lock:
+                    _persist_baseline[gkey] = snapshot
             except Exception as exc:  # noqa: BLE001
                 logger.warning('保存分组池冷却状态失败 group=%s: %s', gkey[:32], exc)
                 with _lock:
@@ -669,6 +650,11 @@ def _persist_loop(stop: threading.Event) -> None:
 
 def start_persistence(upstreams: list[dict] | None = None) -> None:
     """加载本地分组已持久化的冷却状态并启动后台批量写线程（应用启动调用）。"""
+    with _lifecycle_lock:
+        _start_persistence(upstreams)
+
+
+def _start_persistence(upstreams: list[dict] | None) -> None:
     global _persist_enabled, _persist_thread, _persist_stop
     with _lock:
         if _persist_thread is not None and _persist_thread.is_alive():
@@ -691,7 +677,8 @@ def start_persistence(upstreams: list[dict] | None = None) -> None:
                     continue
                 gkey = _group_key(upstream)
                 valid_keys.add(_persist_key_for(gkey))
-                load_persisted_group(gkey, auth_dir)
+                if upstreamsvc.uses_local_group_pool(upstream):
+                    load_persisted_group(gkey, auth_dir)
             except Exception as exc:  # noqa: BLE001 —— 单组异常不阻断启动/其它组
                 logger.warning('加载分组池持久化状态异常: %s', exc)
         _prune_persisted_groups(valid_keys)
@@ -705,6 +692,11 @@ def start_persistence(upstreams: list[dict] | None = None) -> None:
 
 def stop_persistence() -> None:
     """停止后台写线程并把剩余脏状态同步落盘（应用关闭/测试清理调用）。"""
+    with _lifecycle_lock:
+        _stop_persistence()
+
+
+def _stop_persistence() -> None:
     global _persist_enabled, _persist_thread
     with _lock:
         thread = _persist_thread
@@ -716,9 +708,11 @@ def stop_persistence() -> None:
         thread.join(timeout=2.0)
     # Flush while persistence is still enabled. Disabling first makes
     # _flush_dirty return immediately and loses the final cooldown snapshot.
-    _flush_dirty()
-    with _lock:
-        _persist_enabled = False
+    try:
+        _flush_dirty()
+    finally:
+        with _lock:
+            _persist_enabled = False
 
 
 def _normalize_auth_dir(value: object) -> str:
@@ -793,7 +787,9 @@ def _attach_pin(gkey: str, acct: dict, snap: grouppin.Snapshot, record: dict) ->
         if not legacy_auth and record.get('until', 0) > now:
             rt.wait_until(record['until'], record['reason'])
         for model, (until, reason) in record.get('models', {}).items():
-            if until > max(now, rt.model_blocks.get(model, (0, ''))[0]):
+            existing = rt.model_blocks.get(model)
+            if until > now and (not existing or existing[0] <= now
+                                or _model_priority((until, reason)) > _model_priority(existing)):
                 rt.model_blocks[model] = (until, reason)
         _mark_dirty(gkey)
     return rt
@@ -909,11 +905,13 @@ class _Attempt:
     """请求持有账号和出发时的登录代次。运行态只保存一个不含凭证的代次标记。"""
     account: dict = field(repr=False)
     generation: object
+    runtime: _AccountRuntime = field(repr=False, compare=False)
 
     @classmethod
     def start(cls, gkey: str, account: dict) -> _Attempt:
         with _lock:
-            return cls(account, _runtime_for(gkey, account['uid']).login_generation)
+            rt = _runtime_for(gkey, account['uid'])
+            return cls(account, rt.login_generation, rt)
 
     def matches_file(self, *, allow_disabled: bool = False) -> bool:
         path = self.account.get('path')
@@ -933,13 +931,16 @@ class _Attempt:
 
 
 @contextmanager
-def _state_change(gkey: str, uid: str, attempt: _Attempt | None):
+def _state_change(gkey: str, uid: str, attempt: _Attempt | None, *, persist: bool = True):
     """在账号文件锁内复核导入/续期，登录代次在池锁内复核。各把锁均不跨 await。"""
     path = attempt.account.get('path') if attempt else None
     with file_lock(path) if isinstance(path, Path) else nullcontext():
         matches = attempt is None or attempt.matches_file(allow_disabled=True)
         with _lock:
-            rt = _runtime_for(gkey, uid)
+            rt = _runtime_by_group.get(gkey, {}).get(uid) if attempt else _runtime_for(gkey, uid)
+            if rt is None:
+                yield None
+                return
             if matches and attempt is not None and rt.pin:
                 # 另一进程可能刚重登或记录了更长的等待。接收回执前合并同一绑定的最新状态。
                 try:
@@ -959,13 +960,17 @@ def _state_change(gkey: str, uid: str, attempt: _Attempt | None):
                 yield rt
             finally:
                 _save_pin(rt)
-                _mark_dirty(gkey)
+                if persist:
+                    _mark_dirty(gkey)
 
 
-def _begin_attempt(gkey: str, uid: str, bare_model: str = '', *, realm: str = '') -> bool:
+def _begin_attempt(gkey: str, uid: str, bare_model: str = '', *, realm: str = '',
+                   attempt: _Attempt | None = None) -> bool:
     """在续期或消费前占用并发名额，人工交接必须等待整个请求结束。"""
     with _lock:
-        rt = _runtime_for(gkey, uid)
+        rt = _runtime_by_group.get(gkey, {}).get(uid) if attempt else _runtime_for(gkey, uid)
+        if attempt and (rt is not attempt.runtime or rt.login_generation is not attempt.generation):
+            return False
         if not rt.healthy_for_model(time.time(), bare_model) or rt.in_flight >= _MAX_IN_FLIGHT_PER_ACCOUNT:
             return False
         rt.in_flight += 1
@@ -973,10 +978,13 @@ def _begin_attempt(gkey: str, uid: str, bare_model: str = '', *, realm: str = ''
         return True
 
 
-def _finish_attempt(gkey: str, uid: str, guard: spendguard.SpendGuard | None = None) -> None:
+def _finish_attempt(gkey: str, uid: str, guard: spendguard.SpendGuard | None = None,
+                    *, attempt: _Attempt | None = None) -> None:
     with _lock:
-        rt = _runtime_for(gkey, uid)
-        rt.in_flight = max(0, rt.in_flight - 1)
+        # 旧请求只能释放出发时实际占用的名额。删除后同 UID 重新导入会创建新的运行态。
+        rt = attempt.runtime if attempt else _runtime_by_group.get(gkey, {}).get(uid)
+        if rt is not None:
+            rt.in_flight = max(0, rt.in_flight - 1)
     if guard is not None:
         guard.release()
 
@@ -1020,6 +1028,7 @@ def clear_local_missing_model(upstream: dict, uid: str, model: str) -> bool:
             return block[0] <= time.time()
         del rt.model_blocks[model]
         _save_pin(rt)
+        _mark_dirty(_group_key(upstream))
         return True
 
 
@@ -1497,6 +1506,11 @@ def _prepare_outbound_body(body: dict, bare_model: str) -> dict:
     return payload
 
 
+def _next_backoff(rate: tuple[int, float] | None) -> tuple[int, float]:
+    count = min((rate[0] if rate else 0) + 1, 8)
+    return count, min(_DEFAULT_SOFT_COOLDOWN * 2 ** (count - 1), 7200.0)
+
+
 def _classify_failure(
     gkey: str,
     uid: str,
@@ -1517,6 +1531,10 @@ def _classify_failure(
     if 300 <= status_code < 400:
         return 'auth_gateway_unavailable'
     signal = auth_signal or tencent._dispatch_auth_signal(status_code, raw_text, headers, code)
+    if not signal and status_code not in (401, 402, 503):
+        code_str = upstreamerrors.model_rate_conflict(raw_text) or code_str
+        if status_code == 403 and code_str in ('6004', '429'):
+            code_str = '403'
     if not signal and (200 <= status_code < 300 or status_code in (400, 429)):
         rate = upstreamerrors.provider_rate(raw_text)
         if rate == 'model_busy' and bare_model:
@@ -1576,9 +1594,10 @@ def _classify_failure(
     if status_code in (402, 503):
         code_str = str(status_code)
     elif status_code == 429:
-        if code_str == '6020' or 'queue.waiting.title' in tencent._parse_error_body(raw_text, status_code)[1]:
+        if code_str == '6020' or (code_str not in ('14017', '14018', 'request_rejected')
+                                   and 'queue.waiting.title' in tencent._parse_error_body(raw_text, status_code)[1]):
             return 'queue'
-        if code_str not in ('6004', '14017', '14018'):
+        if code_str not in ('6004', '14017', '14018', 'request_rejected'):
             code_str = '429'
     elif raw_text:
         message = tencent._parse_error_body(raw_text, status_code)[1].lstrip()
@@ -1620,53 +1639,35 @@ def _classify_failure(
 
         # 1) 模型级 / 账号级限流（6004 / 429）
         if code_str in ('429', '6004'):
-            # resetAt/字段解析在 upstreamerrors.retry_seconds 中统一完成；这里按
-            # 显式重置与默认退避区分，并避免较短的新回执改写更长的既有冷却原因。
             wait = upstreamerrors.retry_seconds(headers, raw_text, now=now)
-            model_scoped = bool(bare_model) and code_str == '6004'
-            if wait is None:
-                # 无任何明确等待：60s 起按连续限流有界指数退避（封顶 2h）；冷却中的
-                # 再次 429 不推进、不延长。按模型/账号分别计数，成功后清零；显式
-                # 重置时间只清零对应范围。
-                if model_scoped:
-                    model_cooling = (rt.model_blocks.get(bare_model) or (0.0, ''))[0] > now
-                    if model_cooling:
-                        wait = _DEFAULT_SOFT_COOLDOWN
-                    else:
-                        streak = min(max(rt.model_rate_streaks.get(bare_model, 0), 0) + 1, 8)
-                        rt.model_rate_streaks[bare_model] = streak
-                        rt.rate_until = now + min(_DEFAULT_SOFT_COOLDOWN * (2 ** (streak - 1)), 7200.0)
-                        wait = min(_DEFAULT_SOFT_COOLDOWN * (2 ** (streak - 1)), 7200.0)
+            if bare_model and code_str == '6004':
+                block = rt.model_blocks.get(bare_model)
+                prior = block[0] if block and block[1] == _MODEL_RATE_REASON else 0.0
+                if wait is None:
+                    if prior > now:  # 同一窗口内并发回执不能推进或延长默认退避
+                        return 'rate_limit'
+                    rate = _backoff(rt.model_rate_streaks.get(bare_model),
+                                    rt.model_rate_until.get(bare_model), now)
+                    count, wait = _next_backoff(rate)
+                    rt.model_rate_streaks[bare_model] = count
+                    rt.model_rate_until[bare_model] = now + wait
                 else:
-                    if rt.cool_until > now:
-                        wait = _DEFAULT_SOFT_COOLDOWN
-                    else:
-                        rt.rate_streak = min(max(rt.rate_streak, 0) + 1, 8)
-                        wait = min(_DEFAULT_SOFT_COOLDOWN * (2 ** (rt.rate_streak - 1)), 7200.0)
-                        rt.rate_until = now + wait
-            else:
-                if model_scoped:
                     rt.model_rate_streaks.pop(bare_model, None)
+                    rt.model_rate_until.pop(bare_model, None)
+                rt.model_blocks[bare_model] = (max(prior, now + wait), _MODEL_RATE_REASON)
+            else:
+                if wait is None:
+                    if rt.cool_until > now and rt.cool_reason != 'upstream 502':
+                        return 'rate_limit'
+                    rt.rate_streak, wait = _next_backoff(_backoff(rt.rate_streak, rt.rate_until, now))
+                    rt.rate_until = now + wait
                 else:
                     rt.rate_streak = 0
-            until = now + wait
-            if model_scoped:
-                previous = rt.model_blocks.get(bare_model)
-                if previous and previous[1] == _MODEL_RATE_REASON:
-                    until = max(until, previous[0])
-                rt.model_blocks[bare_model] = (until, _MODEL_RATE_REASON)
-            else:
-                # 既有更长冷却（如积分耗尽/5xx）不被较短或更长 429 改标签或缩短；
-                # 只有已过期或 429 自身的冷却才更新。
-                if rt.cool_until <= now:
-                    rt.cool_until = until
+                    rt.rate_until = 0.0
+                # 不覆盖积分等保护原因，也不能因另一条较短的冷却提前放行。
+                if rt.cool_until <= now or rt.cool_reason == 'upstream 502':
                     rt.cool_reason = '429 rate limit'
-                elif rt.cool_reason == '429 rate limit':
-                    # Late/duplicate 429 receipts must never shorten an existing
-                    # account cooldown, even when the current receipt has no wait.
-                    rt.cool_until = max(rt.cool_until, until)
-                if rt.cool_reason == '429 rate limit':
-                    rt.rate_until = max(rt.rate_until, rt.cool_until)
+                rt.cool_until = max(rt.cool_until, now + wait)
             return 'rate_limit'
 
         # 2) 账号封禁（渠道校验已在前面排除）
@@ -1702,15 +1703,17 @@ def _classify_failure(
 def _note_success(gkey: str, uid: str, attempt: _Attempt | None = None,
                   bare_model: str = '') -> None:
     now = time.time()
-    with _state_change(gkey, uid, attempt) as rt:
+    with _state_change(gkey, uid, attempt, persist=False) as rt:
         if rt is None:
             return
         rt.success_count += 1
         rt.consecutive_fails = 0
         if rt.rate_streak:
             rt.rate_streak = 0
+            rt.rate_until = 0.0
             _mark_dirty(gkey)
         if bare_model and rt.model_rate_streaks.pop(bare_model, None) is not None:
+            rt.model_rate_until.pop(bare_model, None)
             _mark_dirty(gkey)
         # 同一凭证更早发出的慢请求可能在过期回执之后成功，不能撤销预续期。
         stale = attempt and (rt.renewal_blocked(attempt.account) or (
@@ -2150,9 +2153,9 @@ def _failure_outcome(
             (message or 'Invalid request')[:500], status,
             err_type='invalid_request_error', code=str(code or 'invalid_request'), account_label=label)}
     if verdict == 'rate_limit':
+        model_rate = str(code).strip() == '6004' and bare_model and not upstreamerrors.model_rate_conflict(raw)
         with _lock:
             rt = _runtime_for(gkey, uid)
-            model_rate = str(code).strip() == '6004' and bare_model
             block = rt.model_blocks.get(bare_model)
             until = max(rt.cool_until, block[0] if block and block[1] == _MODEL_RATE_REASON else 0)
         reason = '6004: model rate limit' if model_rate else '429: rate limit'
@@ -2197,18 +2200,19 @@ def _first_event_failure(
             wait = upstreamerrors.retry_seconds(headers, raw if upstreamerrors.pool_wait_allowed(pool) else '')
             return {'kind': 'no_retry', 'reason': 'pool_error', 'response': _unavailable(
                 pool['reason'], label, time.time() + wait if wait else None)}
-    if upstreamerrors.provider_rate(raw):
+    # 在把业务码换成合成的 HTTP 状态之前检查真实的 200 错误信封。
+    # 真实 429 不足以证明登录失效，不能让这一规则吞掉流中的凭证拒绝。
+    signal = upstreamerrors.auth_signal(200, raw, access_only=True)
+    if signal or upstreamerrors.provider_rate(raw):
         return _failure_outcome(gkey, uid, bare_model, 200, code, message, raw, path, label,
-                                headers=headers, attempt=attempt)
+                                headers=headers, auth_signal=signal, attempt=attempt)
     key = str(code).strip()
     if key in _WAIT_STATUS:
         return _failure_outcome(gkey, uid, bare_model, _WAIT_STATUS[key], code, message, raw, path,
                                 label, headers=headers, attempt=attempt)
     status = 400 if key in _CHAT_BAD_REQUEST_CODES else 502
-    signal = upstreamerrors.auth_signal(200, raw, access_only=True)
-    if not signal:
-        signal = upstreamerrors.auth_signal(
-            200, json.dumps({'error': {'code': code, 'message': message}}), access_only=True)
+    signal = upstreamerrors.auth_signal(
+        200, json.dumps({'error': {'code': code, 'message': message}}), access_only=True)
     return _failure_outcome(gkey, uid, bare_model, status, code, message, raw, path, label,
                             headers=headers, auth_signal=signal, attempt=attempt, event=True)
 
@@ -2509,7 +2513,7 @@ class GroupPoolClient:
             label = format_account_label(acct.get('nickname', ''), uid)
 
             attempt = _Attempt.start(gkey, acct)
-            if not _begin_attempt(gkey, uid, bare_model, realm=acct['realm']):
+            if not _begin_attempt(gkey, uid, bare_model, realm=acct['realm'], attempt=attempt):
                 continue
             guard = spendguard.SpendGuard()
             outcome = None
@@ -2531,7 +2535,7 @@ class GroupPoolClient:
             finally:
                 # 流式成功接管时 in_flight 在流关闭时扣减；非流式或失败在此处立即释放
                 if not getattr(outcome, '_holds_inflight', False):
-                    _finish_attempt(gkey, uid, guard)
+                    _finish_attempt(gkey, uid, guard, attempt=attempt)
 
             kind = outcome['kind']
             if kind == spendguard.CODE:
@@ -2770,7 +2774,7 @@ class GroupPoolClient:
                 try:
                     await _close_group_stream(resp, client)
                 finally:
-                    _finish_attempt(gkey, uid, guard)
+                    _finish_attempt(gkey, uid, guard, attempt=attempt)
 
             async def _stream_bytes() -> AsyncIterator[bytes]:
                 # 只透传上游 chunk：网关的 SSE 不变量禁止自造 `[DONE]` 帧
@@ -2865,7 +2869,7 @@ class GroupPoolClient:
                 if await _account_paused(acct):
                     failures.append(_unavailable('paused'))
                     continue
-                if not _begin_attempt(gkey, acct['uid'], realm=target_realm):
+                if not _begin_attempt(gkey, acct['uid'], realm=target_realm, attempt=attempt):
                     failures.append(_pool_error(gkey, candidates, target_realm, ''))
                     continue
                 uid = acct['uid']
@@ -2905,7 +2909,7 @@ class GroupPoolClient:
                 except Exception:  # noqa: BLE001
                     ok, models = False, []
                 finally:
-                    _finish_attempt(gkey, uid)
+                    _finish_attempt(gkey, uid, attempt=attempt)
                 if 'account_changed' in refused:
                     break
                 if refused:
@@ -3013,7 +3017,7 @@ class GroupPoolClient:
                 paused.add(uid)
                 continue
 
-            if not _begin_attempt(gkey, uid, realm=acct['realm']):
+            if not _begin_attempt(gkey, uid, realm=acct['realm'], attempt=attempt):
                 continue
             guard = spendguard.SpendGuard()
             try:
@@ -3061,7 +3065,7 @@ class GroupPoolClient:
                     return _oai_err_response('上游搜索连接失败', 502, code='upstream_unavailable',
                                              account_label=last_label)
             finally:
-                _finish_attempt(gkey, uid, guard)
+                _finish_attempt(gkey, uid, guard, attempt=attempt)
 
             text = raw.decode('utf-8', errors='replace')
             if 200 <= status_code < 300:

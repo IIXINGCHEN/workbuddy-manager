@@ -4623,8 +4623,8 @@ async def account_delete(filename: str, upstream_id: int | None = Query(None),
     group = _group(upstream_id)
     base_dir = _require_dir(group)
     uid = _delete_account_file(filename, base_dir)
-    if uid and upstreamsvc.uses_local_group_pool(group):
-        grouppool.forget_account(group, uid)
+    if uid:
+        grouppool.forget_removed_accounts(group, uid)
     _invalidate_account_cache(group)
     reload.request_restart(upstream=_reload_target(group))
     return {'success': True}
@@ -4673,10 +4673,7 @@ async def account_move(
     uid = str((moved.get('account') or {}).get('uid') or moved.get('uid') or '')
     if uid:
         creditsvc.move_session(uid, src_dir, dst_dir, _auth_dict(moved, dst_dir))
-        if upstreamsvc.uses_local_group_pool(src):
-            grouppool.forget_account(src, uid)
-        if upstreamsvc.uses_local_group_pool(dst):
-            grouppool.forget_account(dst, uid)
+        grouppool.forget_removed_accounts(src, uid)
     db.move_account_added(uid, src_dir, dst_dir)
     # 源分组少一个、目标分组多一个：两份列表缓存都要作废（issue #444）。
     _invalidate_account_cache(src)
@@ -5086,12 +5083,11 @@ async def accounts_batch_delete(
         except HTTPException as exc:
             results.append({'file': filename, 'uid': '', 'ok': False, 'message': str(exc.detail)})
             continue
-        if uid and upstreamsvc.uses_local_group_pool(group):
-            grouppool.forget_account(group, uid)
         removed_any = True
         results.append({'file': filename, 'uid': uid, 'ok': True, 'message': '已删除'})
     reload_triggered = False
     if removed_any:
+        grouppool.forget_removed_accounts(group, *(row['uid'] for row in results if row['ok']))
         _invalidate_account_cache(group)
         reload_triggered = reload.request_restart(upstream=_reload_target(group))
     succeeded = sum(1 for r in results if r.get('ok') is True)

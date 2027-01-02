@@ -2812,13 +2812,7 @@ async def probe_account(auth: dict, model: str = DEFAULT_PROBE_MODEL, *,
 
 
 def _retry_disabled(raw: str) -> bool:
-    """只信任错误信封中的布尔值，忽略响应正文、元数据和字符串形式的同名字段。"""
-    try:
-        body = json.loads(raw)
-    except (TypeError, ValueError, RecursionError):
-        return False
-    policy = body.get('retry_policy') if isinstance(body, dict) else None
-    return isinstance(policy, dict) and policy.get('retry') is False
+    return upstreamerrors.retry_disabled(raw)
 
 
 def _dispatch_auth_signal(status: int, raw: str, headers, code: object) -> str:

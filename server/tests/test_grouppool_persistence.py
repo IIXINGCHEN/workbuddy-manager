@@ -2,34 +2,21 @@
 from __future__ import annotations
 
 import json
-import math
+import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
-import tempfile
 from unittest import mock
 
-try:
-    from server.services import grouppool
-except ImportError:  # offline sandbox: stub optional HTTP deps only
-    import sys
-    import types
-    _fake_httpx = types.ModuleType('httpx')
-    _fake_httpx.Headers = dict
-    _fake_httpx.Response = object
-    _fake_httpx.AsyncClient = object
-    _fake_anyio = types.ModuleType('anyio')
-    _fake_anyio.get_cancelled_exc_class = lambda: Exception
-    sys.modules.setdefault('httpx', _fake_httpx)
-    sys.modules.setdefault('anyio', _fake_anyio)
-    from server.services import grouppool
-
 from server import config, db
+from server.services import grouppool
 
 
-class GroupPoolPersistenceTest(unittest.TestCase):
+class _PersistenceFixture(unittest.TestCase):
     def setUp(self) -> None:
         grouppool.stop_persistence()
+        grouppool.reset_state()
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -45,13 +32,13 @@ class GroupPoolPersistenceTest(unittest.TestCase):
             'base_url': 'http://localhost:7863/', 'is_default': False,
         }
         self.gkey = grouppool._group_key(self.group)
-        self.patch = mock.patch.multiple(config, DB_PATH=self.root / 'manager.db')
-        self.patch.start()
-        self.addCleanup(self.patch.stop)
-        db._conn = None
+        self.enterContext(mock.patch.multiple(config, DB_PATH=self.root / 'manager.db',
+                                              AUTH_DIR=self.root / 'default',
+                                              WB2API_BASE='http://127.0.0.1:7863'))
+        self.enterContext(mock.patch.object(db, '_conn', None))
         self.addCleanup(self._close_db)
-        self.addCleanup(grouppool.stop_persistence)
         self.addCleanup(grouppool.reset_state)
+        self.addCleanup(grouppool.stop_persistence)
 
     @staticmethod
     def _close_db() -> None:
@@ -67,6 +54,11 @@ class GroupPoolPersistenceTest(unittest.TestCase):
         grouppool.reset_state()
         self.start()
 
+    def saved(self):
+        return db.get_setting(grouppool._persist_key_for(self.gkey), {}).get('accounts', {})
+
+
+class GroupPoolPersistenceTest(_PersistenceFixture):
     def test_cooling_and_model_blocks_survive_restart_without_ephemeral_state(self) -> None:
         self.start()
         now = time.time()
@@ -76,7 +68,7 @@ class GroupPoolPersistenceTest(unittest.TestCase):
         grouppool._classify_failure(
             self.gkey, 'u2', 'm', 429, 429, 'rate limit',
             headers={'Retry-After': '600'})
-        reset = d_u1 = grouppool._runtime_for(self.gkey, 'u1').model_blocks['glm-5.3'][0]
+        reset = grouppool._runtime_for(self.gkey, 'u1').model_blocks['glm-5.3'][0]
         rt1 = grouppool._runtime_for(self.gkey, 'u1')
         rt1.in_flight = 2
         rt1.swrr_current = 9.5
@@ -205,14 +197,16 @@ class GroupPoolPersistenceTest(unittest.TestCase):
 
     def test_db_failure_never_breaks_classification_or_flush(self) -> None:
         with mock.patch.object(db, 'get_setting', side_effect=RuntimeError('db down')), \
-                mock.patch.object(db, 'set_setting', side_effect=RuntimeError('db down')), \
+                mock.patch.object(db, 'update_setting', side_effect=RuntimeError('db down')), \
                 mock.patch.object(db, 'query', side_effect=RuntimeError('db down')):
             grouppool.start_persistence(upstreams=[self.group])
             verdict = grouppool._classify_failure(
                 self.gkey, 'u1', 'm', 429, 429, 'rate limit')
             self.assertEqual(verdict, 'rate_limit')
             grouppool.flush_pending()
-            grouppool.stop_persistence()
+            self.assertIn(self.gkey, grouppool._persist_dirty)
+        grouppool.stop_persistence()
+        self.assertIn('u1', self.saved())
         rt = grouppool._runtime_for(self.gkey, 'u1')
         self.assertGreater(rt.cool_until, time.time())
 
@@ -241,10 +235,126 @@ class GroupPoolPersistenceTest(unittest.TestCase):
         self.assertTrue(a.endswith(str(self.auth_dir)))
 
 
-class PersistenceHardeningTest(GroupPoolPersistenceTest):
+class PersistenceHardeningTest(_PersistenceFixture):
+    def test_streaks_keep_independent_deadlines_then_expire_in_memory_and_on_restart(self):
+        clock = self.enterContext(mock.patch.object(grouppool.time, 'time', return_value=1_800_000_000))
+        self.start()
+        reject = grouppool._classify_failure
+        reject(self.gkey, 'u1', 'm1', 429, 6004, '')
+        clock.return_value += 45
+        reject(self.gkey, 'u1', 'm1', 429, 6004, '')  # 晚到的回执不能延长窗口
+        reject(self.gkey, 'u1', '', 429, 429, '')
+        clock.return_value += 20
+        reject(self.gkey, 'u1', '', 429, 429, '')
+        reject(self.gkey, 'u1', 'm2', 429, 6004, '')
+        self.restart()
+        rt = grouppool._runtime_for(self.gkey, 'u1')
+        self.assertEqual((rt.rate_streak, rt.rate_until, rt.cool_until), (1, 1_800_000_105, 1_800_000_105))
+        self.assertEqual(rt.model_rate_streaks, {'m1': 1, 'm2': 1})
+        self.assertNotIn('m1', rt.model_blocks)
+        self.assertEqual(rt.model_rate_until, {'m1': 1_800_000_060, 'm2': 1_800_000_125})
+        clock.return_value += 65
+        self.assertTrue(rt.healthy_for_model(clock.return_value, 'm1'))
+        reject(self.gkey, 'u1', 'm1', 429, 6004, '')
+        reject(self.gkey, 'u1', '', 429, 429, '')
+        self.assertEqual(rt.model_blocks['m1'][0], clock.return_value + 120)
+        self.assertEqual(rt.cool_until, clock.return_value + 120)
+        self.restart()
+        rt = grouppool._runtime_for(self.gkey, 'u1')
+        self.assertEqual(rt.model_rate_streaks, {'m1': 2, 'm2': 1})
+        clock.return_value += 3800
+        reject(self.gkey, 'u1', 'm2', 429, 6004, '')
+        reject(self.gkey, 'u1', '', 429, 429, '')
+        self.assertEqual(rt.cool_until, clock.return_value + 60)
+        self.assertEqual(rt.model_blocks['m2'][0], clock.return_value + 60)
+        self.restart()
+        self.assertEqual(grouppool._runtime_for(self.gkey, 'u1').model_rate_streaks, {'m2': 1})
+
+    def test_success_reset_and_probe_clear_only_observed_records(self):
+        clock = self.enterContext(mock.patch.object(grouppool.time, 'time', return_value=1_800_000_000))
+        self.start()
+        for model in ('one', 'two', 'other'):
+            grouppool._classify_failure(self.gkey, 'u1', model, 429, 6004, '')
+        grouppool._classify_failure(self.gkey, 'u1', '', 429, 429, '')
+        grouppool._classify_failure(self.gkey, 'u1', 'missing', 400, 11102, '')
+        self.restart()
+        clock.return_value += 61
+        self.assertTrue(grouppool.clear_local_missing_model(self.group, 'u1', 'missing'))
+        grouppool._note_success(self.gkey, 'u1', bare_model='one')
+        grouppool._classify_failure(self.gkey, 'u1', 'two', 429, 6004, '', headers={'retry-after': '90'})
+        self.restart()
+        rt = grouppool._runtime_for(self.gkey, 'u1')
+        self.assertEqual((rt.rate_streak, rt.rate_until), (0, 0))
+        self.assertEqual(rt.model_rate_streaks, {'other': 1})
+        self.assertEqual(rt.model_blocks, {'two': (clock.return_value + 90, grouppool._MODEL_RATE_REASON)})
+        self.assertFalse(grouppool.clear_local_missing_model(self.group, 'u1', 'two'))
+        grouppool._classify_failure(self.gkey, 'u2', '', 429, 429, '')
+        grouppool.flush_pending()
+        clock.return_value += 61
+        grouppool._note_success(self.gkey, 'u2')
+        self.restart()
+        self.assertNotIn('u2', self.saved())
+
+    def test_newer_peer_wait_is_kept_but_cleared_stale_copy_is_not_reinserted(self):
+        self.start()
+        for model in ('first', 'second'):
+            grouppool._classify_failure(self.gkey, 'u1', model, 400, 11102, '')
+        grouppool.flush_pending()
+        key = grouppool._persist_key_for(self.gkey)
+        peer = db.get_setting(key)
+        blocks = peer['accounts']['u1']['model_blocks']
+        del blocks['first']
+        blocks['second'] = [time.time() + 90, grouppool._MODEL_RATE_REASON]
+        db.set_setting(key, peer)
+        self.assertTrue(grouppool.clear_local_missing_model(self.group, 'u1', 'second'))
+        self.restart()
+        self.assertEqual(self.saved()['u1']['model_blocks'], blocks)
+        self.assertFalse(grouppool.clear_local_missing_model(self.group, 'u1', 'second'))
+
+    def test_reject_untrusted_model_streaks_and_cooldown_reasons(self):
+        now = time.time()
+        record = {'cool_reason': 'upstream private-text', 'cool_until': now + 300,
+                  'model_rate_streaks': {'m': [99, now], 'secret\nkey': [1, now], 'bad': [True, now],
+                                         'future': [2, now + 8 * 86400], 'nan': [2, float('nan')],
+                                         'old': [8, now - 3601], 'bad_shape': {'count': 2}}}
+        self.assertEqual(grouppool._decode_persisted_account(record, now),
+                         {'model_rate_streaks': {'m': (8, now)}})
+
+    def test_flush_waits_outside_pool_lock_and_queues_new_receipts(self):
+        self.start()
+        grouppool._classify_failure(self.gkey, 'u1', 'm1', 429, 6004, '')
+        snapshot_taken, resume = threading.Event(), threading.Event()
+        original = grouppool._known_group_uids
+
+        def scanning(path):
+            snapshot_taken.set()
+            if not resume.wait(5):
+                raise TimeoutError('账号目录扫描仍占用分组锁')
+            return original(path)
+
+        with mock.patch.object(grouppool, '_known_group_uids', side_effect=scanning):
+            flush = threading.Thread(target=grouppool.flush_pending)
+            flush.start()
+            try:
+                self.assertTrue(snapshot_taken.wait(5))
+                grouppool._classify_failure(self.gkey, 'u1', 'm2', 429, 6004, '')
+            finally:
+                resume.set()
+                flush.join(5)
+            self.assertFalse(flush.is_alive())
+        self.restart()
+        self.assertEqual(grouppool._runtime_for(self.gkey, 'u1').model_rate_streaks, {'m1': 1, 'm2': 1})
+
     def test_group_key_is_lexical_and_symlink_independent(self) -> None:
         link = self.root / 'link'
-        link.symlink_to(self.auth_dir)
+        try:
+            link.symlink_to(self.auth_dir, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+            # Windows 未授予创建符号链接特权，模拟两条路径指向同一目标。
+            self.enterContext(mock.patch.object(Path, 'resolve', return_value=self.auth_dir))
+            self.enterContext(mock.patch('os.path.realpath', return_value=str(self.auth_dir)))
         a = grouppool._group_key({'id': 9, 'auth_dir': str(self.auth_dir)})
         b = grouppool._group_key({'id': 9, 'auth_dir': str(link)})
         c = grouppool._group_key({'id': 9, 'auth_dir': str(self.auth_dir) + '//'})
@@ -291,7 +401,52 @@ class PersistenceHardeningTest(GroupPoolPersistenceTest):
         self.assertIsNone(db.get_setting('grouppool_state:v1:stale'))
 
 
-class PersistenceCleanupTest(GroupPoolPersistenceTest):
+class PersistenceCleanupTest(_PersistenceFixture):
+    def test_duplicate_disabled_file_and_incomplete_write_preserve_cooldown(self):
+        self.start()
+        grouppool._classify_failure(self.gkey, 'u1', 'm', 429, 6004, '')
+        grouppool.flush_pending()
+        path = self.auth_dir / 'workbuddy-u1.json'
+        backup = self.auth_dir / 'workbuddy-copy.json.disabled'
+        path.rename(backup)
+        grouppool.forget_removed_accounts(self.group, 'u1')
+        self.restart()
+        self.assertIn('u1', self.saved())
+        backup.write_text('{}', encoding='utf-8')
+        grouppool.forget_removed_accounts(self.group, 'u1')
+        self.restart()
+        self.assertIn('u1', self.saved())
+        backup.unlink()
+        grouppool.forget_removed_accounts(self.group, 'u1')
+        self.assertNotIn('u1', self.saved())
+
+    def test_old_receipt_after_file_change_or_group_removal_cannot_recreate_account(self):
+        self.start()
+        account = next(a for a in grouppool._load_group_accounts(self.auth_dir) if a['uid'] == 'u1')
+        attempt = grouppool._Attempt.start(self.gkey, account)
+        account['path'].write_text('{"uid":"other","accessToken":"replacement"}', encoding='utf-8')
+        for removed in (False, True):
+            if removed:
+                grouppool.forget_group(self.group)
+            result = grouppool._classify_failure(self.gkey, 'u1', 'm', 429, 6004, '', attempt=attempt)
+            self.assertEqual(result, 'account_changed')
+            grouppool._finish_attempt(self.gkey, 'u1')
+            grouppool.flush_pending()
+            self.assertFalse(self.saved())
+        self.assertNotIn(self.gkey, grouppool._runtime_by_group)
+
+    def test_late_release_after_reimport_does_not_free_new_request_slot(self):
+        old = grouppool._Attempt.start(self.gkey, {'uid': 'u1'})
+        self.assertTrue(grouppool._begin_attempt(self.gkey, 'u1', attempt=old))
+        grouppool.forget_account(self.group, 'u1')
+        new = grouppool._Attempt.start(self.gkey, {'uid': 'u1'})
+        self.assertFalse(grouppool._begin_attempt(self.gkey, 'u1', attempt=old))
+        self.assertTrue(grouppool._begin_attempt(self.gkey, 'u1', attempt=new))
+        grouppool._finish_attempt(self.gkey, 'u1', attempt=old)
+        self.assertEqual(new.runtime.in_flight, 1)
+        self.assertEqual(old.runtime.in_flight, 0)
+        grouppool._finish_attempt(self.gkey, 'u1', attempt=new)
+
     def test_forget_account_removes_memory_and_persisted_state(self) -> None:
         self.start()
         grouppool._classify_failure(self.gkey, 'u1', 'm', 429, 429, 'rate limit')

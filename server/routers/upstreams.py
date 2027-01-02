@@ -128,10 +128,8 @@ def update_upstream(upstream_id: int, body: UpstreamPatch, request: Request,
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail='上游不存在')
-    old_auth_dir = str(current.get('auth_dir') or '').strip()
-    new_auth_dir = str(updated.get('auth_dir') or '').strip()
-    if old_auth_dir != new_auth_dir and old_auth_dir:
-        grouppool.forget_group({**current, 'auth_dir': old_auth_dir})
+    if current.get('auth_dir') and grouppool._group_key(current) != grouppool._group_key(updated):
+        grouppool.forget_group(current)
     # 审计里不写 api_key（可能只是改了个名字），只记改了哪些字段
     security.audit(user, 'update_upstream', updated['name'],
                    f"id={updated['id']}；字段={','.join(sorted(patch)) or '无'}；"

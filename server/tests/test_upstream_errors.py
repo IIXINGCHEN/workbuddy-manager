@@ -5,6 +5,7 @@ import json
 import time
 import unittest
 from email.utils import formatdate
+from unittest import mock
 
 from server.services import grouppool, upstreamerrors
 
@@ -116,6 +117,46 @@ class UpstreamErrorsTest(unittest.TestCase):
                 self.assertIsNone(upstreamerrors.retry_seconds({}, text, now=now))
         self.assertIsNone(upstreamerrors.retry_seconds(
             {}, json.dumps({'code': 6004, 'metadata': {'resetAt': target}}), now=now))
+
+    def test_wait_signals_are_scoped_to_errors_including_one_legacy_layer(self):
+        now = 1798761600
+        target = now + 300
+        clock = '将在 2027-01-01 08:05:00 （UTC+8） 重置'
+        legacy = {'error': {'code': 'rate_limit_exceeded', 'message': json.dumps(
+            {'code': 6004, 'data': {'reset_at_ms': target * 1000}})}}
+        with mock.patch.object(upstreamerrors.time, 'time', return_value=now):
+            self.assertEqual(upstreamerrors.retry_seconds({}, json.dumps(legacy)), 300)
+            self.assertEqual(upstreamerrors.rate_error(429, legacy, {})['retry_after'], 300)
+            self.assertEqual(upstreamerrors.rate_error(429, legacy, {'retry-after': '45'})['retry_after'], 45)
+        self.assertEqual(upstreamerrors.clock_wait(clock, now), 300)
+        for text in (
+            json.dumps({'code': 0, 'data': {'code': 6004, 'resetAt': target}}),
+            json.dumps({'code': 6004, 'metadata': {'msg': clock}}),
+            json.dumps({'choices': [{'message': clock}], 'resetAt': target}),
+            json.dumps({'success': True, 'error': {'code': 6004, 'resetAt': target}}),
+            json.dumps({'code': 6004, 'msg': json.dumps({'code': 6004, 'resetAt': target})}),
+            json.dumps({'code': 6004, 'resetAt': float(target)}),
+            '<html>' + clock + '</html>',
+            'reset at 2027-01-01 08:05:00 UTC--8',
+            'reset at 2027-01-01 08:05:00 UTC+8:-30',
+            'reset at 2027-01-01 08:05:00 GMT+08000',
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(upstreamerrors.retry_seconds({}, text, now=now))
+                self.assertIsNone(upstreamerrors.clock_wait(text, now))
+
+    def test_contradictory_envelopes_do_not_become_model_rate_errors(self):
+        for data in (
+            {'code': 14018, 'error': {'code': 6004}},
+            {'code': 6004, 'data': {'code': 14018}},
+            {'error': {'code': 6004, 'data': {'code': 'token_revoked'}}},
+            {'code': 6004, 'extError': {'code': 'account_restricted'}},
+            {'error': {'code': 429, 'message': json.dumps({'code': 6004, 'error_code': 14018})}},
+            {'code': 6004, 'externalRevocation': True},
+        ):
+            for status in (200, 400, 429):
+                with self.subTest(status=status, data=data):
+                    self.assertIsNone(upstreamerrors.rate_error(status, data, {}))
 
     def test_bearer_challenge_only_uses_trusted_parts(self):
         for header, want in (
@@ -243,8 +284,41 @@ class PoolErrorTest(unittest.TestCase):
         rt.cool_reason = '14018 credit exhausted'
         longer = json.dumps({'code': 6004, 'msg': 'x', 'resetAt': int(now) + 4000})
         grouppool._classify_failure('g', 'u', '', 429, 429, longer)
-        self.assertAlmostEqual(rt.cool_until, credit_until, delta=1.0)
+        self.assertAlmostEqual(rt.cool_until, now + 4000, delta=1.0)
         self.assertEqual(rt.cool_reason, '14018 credit exhausted')
+
+    def test_credit_and_authentication_guards_win_over_model_code(self):
+        for index, (status, body, want) in enumerate((
+            (401, {'code': 6004}, 'auth_rejected'),
+            (402, {'code': 6004}, 'credit_exhausted'),
+            (400, {'code': 'account_restricted', 'error': {'code': 6004}}, 'account_restricted'),
+            (429, {'code': 6004, 'error_code': 14018}, 'credit_exhausted'),
+            (429, {'code': 6004, 'error_code': 14018, 'msg': 'queue.waiting.title'}, 'credit_exhausted'),
+            (429, {'code': 6004, 'data': {'code': 14018}}, 'credit_exhausted'),
+            (429, {'code': 6004, 'extError': {'code': 'token_revoked'}}, 'rate_limit'),
+        )):
+            with self.subTest(status=status, body=body):
+                uid = str(index)
+                verdict = grouppool._classify_failure('g', uid, 'm', status, 6004, json.dumps(body))
+                self.assertEqual(verdict, want)
+                rt = grouppool._runtime_for('g', uid)
+                self.assertFalse(rt.model_blocks or rt.model_rate_streaks)
+                if want == 'rate_limit':
+                    self.assertEqual(rt.cool_reason, '429 rate limit')
+                    self.assertFalse(rt.disabled)
+
+    def test_no_wait_backoff_is_bounded_and_reset_by_explicit_deadline(self):
+        clock = self.enterContext(mock.patch.object(grouppool.time, 'time', return_value=1_800_000_000))
+        rt = grouppool._runtime_for('g', 'u')
+        for wait in (60, 120, 240, 480, 960, 1920, 3840, 7200, 7200):
+            grouppool._classify_failure('g', 'u', 'm', 429, 6004, '')
+            self.assertEqual(rt.model_blocks['m'][0], clock.return_value + wait)
+            clock.return_value += wait
+        grouppool._classify_failure('g', 'u', 'm', 429, 6004, '', headers={'retry-after': '30'})
+        self.assertFalse(rt.model_rate_until or rt.model_rate_streaks)
+        clock.return_value += 30
+        grouppool._classify_failure('g', 'u', 'm', 429, 6004, '')
+        self.assertEqual(rt.model_blocks['m'][0], clock.return_value + 60)
 
     def test_late_failure_cannot_shorten_a_known_model_cooldown(self):
         rt = grouppool._runtime_for('g', 'u')
