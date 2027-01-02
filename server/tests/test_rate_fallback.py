@@ -142,6 +142,7 @@ class RateFallbackConfigTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env):
             with self._with_setting(ratefallback._MISSING):
                 self.assertEqual(settings.rate_fallback_status({}), {
+                    'revision': ratefallback.revision(ratefallback.configuration()),
                     'rules': {'a': 'b'}, 'source': 'environment', 'enabled': True,
                 })
             for value in (None, 42, ['a'], {'a': None}, {'a': ['b']}, {'a': 'global:b'}):
@@ -156,6 +157,7 @@ class RateFallbackConfigTest(unittest.TestCase):
             with self._with_setting({'a': 'b'}):
                 self.assertEqual(ratefallback.load_map(), {})
                 self.assertEqual(settings.rate_fallback_status({}), {
+                    'revision': ratefallback.revision(ratefallback.configuration()),
                     'rules': {'a': 'b'}, 'source': 'database', 'enabled': False,
                 })
 
@@ -178,6 +180,34 @@ class RateFallbackConfigTest(unittest.TestCase):
             self.assertIsNone(ratefallback.target_for('global:a', {'models': ['cn:b']}))
             self.assertEqual(ratefallback.target_for('a', {'models': ['b']}), 'cn:b')
             self.assertEqual(ratefallback.target_for('global:a', {'realm': 'global', 'models': ['b']}), 'global:b')
+
+    def test_stale_editor_cannot_overwrite_a_newer_admin_change(self) -> None:
+        import sqlite3
+        from starlette.requests import Request
+        conn = sqlite3.connect(':memory:')
+        self.addCleanup(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)')
+        with (mock.patch.object(db, 'connect', return_value=conn),
+              mock.patch.object(settings.security, 'audit') as audit,
+              mock.patch.dict(os.environ, {'WB_RATE_FALLBACK_ENABLED': '1', 'WB_RATE_FALLBACK_MAP': '{"a":"b"}'})):
+            state = settings.rate_fallback_status({})
+            request = Request({'type': 'http', 'headers': [
+                (b'if-match', ('"' + state['revision'] + '"').encode())
+            ]})
+            settings.save_rate_fallback({'a': 'c'}, {'role': 'admin'}, request)
+            with self.assertRaises(HTTPException) as err:
+                settings.save_rate_fallback({}, {'role': 'admin'}, request)
+            self.assertEqual(err.exception.status_code, 412)
+            self.assertEqual(settings.get_rate_fallback({}), {'a': 'c'})
+            audit.assert_called_once()
+            conn.execute("UPDATE settings SET value = 'bad-json'")
+            conn.commit()
+            self.assertEqual(ratefallback.load_map(), {})
+            with self.assertRaises(HTTPException) as err:
+                settings.save_rate_fallback({}, {'role': 'admin'}, request)
+            self.assertEqual(err.exception.status_code, 503)
+            self.assertEqual(conn.execute('SELECT value FROM settings').fetchone()[0], 'bad-json')
 
     def test_settings_endpoints_and_pgsync_allowlist(self) -> None:
         self.assertIn(ratefallback.SETTING_KEY, pgsync._SETTING_ALLOWLIST)

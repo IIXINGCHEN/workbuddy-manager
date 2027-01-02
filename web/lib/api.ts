@@ -1177,6 +1177,7 @@ export const proxyApi = {
 };
 
 export interface RateFallbackStatus {
+  revision?: string;
   rules: Record<string, string>;
   enabled: boolean;
   source: 'environment' | 'database' | 'default';
@@ -1203,8 +1204,9 @@ export const settingsApi = {
   saveModelMap: (body: Record<string, string>) =>
     post<Record<string, string>>('/api/settings/model-map', body),
   rateFallbackStatus: () => get<RateFallbackStatus>('/api/settings/rate-fallback/status'),
-  saveRateFallback: (body: Record<string, string>) =>
-    post<Record<string, string>>('/api/settings/rate-fallback', body),
+  saveRateFallback: (body: Record<string, string>, revision?: string) =>
+    post<Record<string, string>>('/api/settings/rate-fallback', body,
+      revision ? {headers: {'If-Match': '"' + revision + '"'}} : undefined),
   users: () => get<UserItem[]>('/api/users'),
   /** 管理端审计日志（登录/改密码/增删用户等，仅管理员可读） */
   auditLogs: (limit = 200) => get<AuditLogPage>('/api/audit-logs', {limit}),

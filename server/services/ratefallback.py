@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -61,12 +62,33 @@ def validate(raw: object) -> dict[str, str]:
 
 def configuration() -> dict:
     """配置缺失才读取环境变量。库内显式 {}、损坏的值和不可用的数据库不能开启计费。"""
-    raw = db.get_setting(SETTING_KEY, _MISSING, strict=True)
+    return _configuration(db.get_setting(SETTING_KEY, _MISSING, strict=True))
+
+
+def _configuration(raw: object) -> dict:
     source = 'database'
     if raw is _MISSING:
         env = os.environ.get('WB_RATE_FALLBACK_MAP', '').strip()
         raw, source = (json.loads(env), 'environment') if env else ({}, 'default')
     return {'rules': validate(raw), 'source': source, 'enabled': enabled()}
+
+
+def revision(state: dict) -> str:
+    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+
+
+class RulesChanged(Exception):
+    pass
+
+
+def save_if_current(clean: dict[str, str], expected: str) -> None:
+    """把最后一次比对和写入放在同一 SQLite 事务，防止覆盖其他管理员的改动。"""
+    def replace(current):
+        if expected != f'"{revision(_configuration(current))}"':
+            raise RulesChanged
+        return clean
+
+    db.update_setting(SETTING_KEY, replace, _MISSING, strict=True)
 
 
 def load_map() -> dict[str, str]:

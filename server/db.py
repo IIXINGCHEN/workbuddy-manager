@@ -1376,7 +1376,7 @@ def delete_setting(key: str) -> None:
     execute('DELETE FROM settings WHERE key = ?', (key,))
 
 
-def update_setting(key: str, updater: Any, default: Any = None) -> Any:
+def update_setting(key: str, updater: Any, default: Any = None, *, strict: bool = False) -> Any:
     """Atomic read-modify-write of a JSON setting (BEGIN IMMEDIATE).
 
     Used by cross-process merge-safe persistence: multiple managers/workers may
@@ -1392,6 +1392,8 @@ def update_setting(key: str, updater: Any, default: Any = None) -> Any:
                 try:
                     current = json.loads(row['value'])
                 except Exception:
+                    if strict:
+                        raise
                     current = default
             updated = updater(current)
             conn.execute(

@@ -141,7 +141,7 @@ export function RateFallbackPanel({models, isAdmin}: {models: ModelInfo[]; isAdm
         if (modelKey(key) === modelKey(src)) delete next[key];
       }
       if (dst) next[src] = dst;
-      const saved = await settingsApi.saveRateFallback(next);
+      const saved = await settingsApi.saveRateFallback(next, latest.revision);
       if (!validRules(saved) || !sameRules(saved, next)) throw new Error(t('settings.rateFallbackUnconfirmed'));
       if (!mounted.current) return;
       setStatus({rules: saved, source: 'database', enabled: true});
