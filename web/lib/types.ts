@@ -598,6 +598,12 @@ export type CatalogSourceKind = 'tencent' | 'upstream' | 'none';
 export interface ModelCatalog {
   models: CatalogModel[];
   source: CatalogSourceKind;
+  /** 腾讯的两个目录来源中有一路未返回可用条目。 */
+  partial?: boolean;
+  /** 含官方客户端内置的媒体模型或补全字段。 */
+  builtin_media?: boolean;
+  /** 服务端本次响应时仍需等待的秒数，手动拉取同样受限。 */
+  retry_after?: number;
   /** 来源的中文说明，直接用于界面标注 */
   source_label: string;
   /** 本次数据取自哪个账号（回退时为 workbuddy2api） */

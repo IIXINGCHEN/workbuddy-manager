@@ -1839,15 +1839,12 @@ async def fetch_models(
     `generation_kind`。默认仍只返回聊天模型，避免聊天模型选择器列出无法按
     chat 协议调用的条目；模型中心需要完整目录，因此会显式开启。
 
-    `notes` 传了列表时，往里追加「没让整次取数失败、但结果不完整」的说明
-    （目前只有一种：`/v3/config` 那一路没取到）。
+    `notes` 传了列表时，往里追加缺失的来源及原因，供模型中心诊断。
     `on_failure` 供独立账号池立即记录任一路的拒绝或等待，即使另一路仍能返回模型。
     仅传归一化状态、拒绝原因枚举和校验后的秒数，绝不传原始响应。
 
-    为什么要管理端自己拉、而不是用上游的 /v1/models：上游把腾讯返回的
-    `name`（显示名）和 `reasoning.supportedEfforts`（推理档位）**丢掉了**，
-    只暴露 id / context_length / max_output_tokens。要做「模型中心」这类
-    带显示名与能力的展示，只能照上游约定直连腾讯接口（同一路径、同一信封）。
+    管理端直连可拿到两路各自的模型信息和失败原因。网关的 /v1/models
+    会合并两路结果，旧版本还会省略显示名、推理档位等字段。
 
     **模型目录是两级取数**（照官方客户端，上游 2026-09-15 commit 0adc345 修的同
     一件事）：企业端点（国内 `/console/...`、国际 `/v2/...` → `/console/...`）**加上**
@@ -1937,8 +1934,9 @@ async def fetch_models(
             if on_failure:
                 on_failure(502, 'auth_gateway_unavailable', None)
             return None, upstreamerrors.AUTH_MESSAGES['auth_gateway_unavailable']
-        except Exception as exc:  # noqa: BLE001
-            return None, f'异常: {err_text(exc)}'
+        except Exception:  # noqa: BLE001
+            # notes 会展示在模型中心。异常原文可能含账号线路、地址或认证头。
+            return None, '连接失败，请检查网络和账号线路'
 
     # 两路并发：串行会把模型中心的等待时间翻倍，而两路互不依赖。
     ent_res, v3_res = await asyncio.gather(
@@ -1947,23 +1945,20 @@ async def fetch_models(
     )
     ent_data, ent_err = ent_res
     v3_data, v3_err = v3_res
-    if ent_data is None and v3_data is None:
-        return False, f'模型接口返回 {ent_err}（/v3/config 亦失败：{v3_err}）'
-    if ent_data is None and notes is not None:
-        notes.append('企业模型目录未取到，本次仅显示 /v3/config 的模型')
-    if v3_data is None and ent_data is not None and notes is not None:
-        # 两路只要有一路成功就算成功，但这种「成功」是残缺的：生图 / 视频模型只在
-        # /v3/config 的全量目录里。不说一声，界面上的表现就是「没有生图 / 视频模型」，
-        # 看不出其实是这一路没取到。
-        notes.append(f'/v3/config 未取到（{v3_err}），本次只有企业端点的对话菜单，'
-                     '生图 / 视频模型可能缺失')
-
     # 各自解析成「id → 条目」再合并。解析函数与 order 分离，是为了让合并
     # 能按「主路原序在前、补缺项在后」输出，而不是依赖字典的插入序。
     ent_items, ent_order = _parse_model_payload(
         ent_data, realm, include_generation=include_generation)
     v3_items, v3_order = _parse_model_payload(
         v3_data, realm, include_generation=include_generation)
+    # 成功信封也可能是 models:null 或空数组。只剩一路时不能拿它裁掉另一路的模型。
+    if notes is not None:
+        if not ent_items:
+            notes.append(f'企业模型目录未取到 · {ent_err or "无可用条目"}')
+        if not v3_items:
+            notes.append(f'/v3/config 未取到 · {v3_err or "无可用条目"}')
+    if ent_data is None and v3_data is None:
+        return False, f'模型接口返回 {ent_err}（/v3/config 亦失败：{v3_err}）'
     if not ent_items and not v3_items:
         return False, '模型接口未返回任何可用模型'
 
@@ -2034,7 +2029,8 @@ def _parse_model_payload(
         items: dict[str, dict] = {}
         order: list[str] = []
         for raw in data:
-            mid = str(raw).strip()
+            # 只有字符串是模型名。不能把 null、数字或错误对象变成可选模型。
+            mid = raw.strip() if isinstance(raw, str) else ''
             if mid and mid not in items:
                 items[mid] = {'id': mid}
                 order.append(mid)
@@ -2086,6 +2082,15 @@ def _parse_model_payload(
     return items, order
 
 
+def model_token_limit(value: object) -> int:
+    """两个目录来源都允许整数字符串，异常上限按未知处理。"""
+    if type(value) in (int, str) or isinstance(value, float) and value.is_integer():
+        n = _as_int(value)
+        if 0 < n < 2**53:
+            return n
+    return 0
+
+
 def _model_entry(m: dict, realm: Realm) -> dict | None:
     """把腾讯模型对象解析成管理端统一的条目；没有 id 时返回 None。"""
     if not isinstance(m, dict) or not isinstance(m.get('id'), str) or not m['id'].strip():
@@ -2095,22 +2100,15 @@ def _model_entry(m: dict, realm: Realm) -> dict | None:
         # 目录里的对象和列表不可直接字符串化后交给 API 调用方。
         return str(value).strip() if type(value) in (str, int, float) else ''
 
-    def token_limit(value: object) -> int:
-        if type(value) in (int, str) or isinstance(value, float) and value.is_integer():
-            n = _as_int(value)
-            if 0 < n < 2**53:
-                return n
-        return 0
-
     reasoning = m.get('reasoning') if isinstance(m.get('reasoning'), dict) else {}
     efforts = reasoning.get('supportedEfforts')
     mid = m['id'].strip()
-    output_tokens = token_limit(m.get('maxOutputTokens'))
+    output_tokens = model_token_limit(m.get('maxOutputTokens'))
     tags = [t for t in m['tags'] if isinstance(t, str) and t] if isinstance(m.get('tags'), list) else []
     return {
         'id': mid,
         'name': text_field(m.get('name')),
-        'context_length': token_limit(m.get('maxInputTokens')),
+        'context_length': model_token_limit(m.get('maxInputTokens')),
         'max_output_tokens': output_tokens,
         'disabled': bool(m.get('disabled')),
         'efforts': ([x.strip() for x in efforts if isinstance(x, str) and x.strip()]

@@ -32,7 +32,7 @@ from .filelock import account_mutation_lock, upstream_config_lock
 from . import realm as _realm
 from .errtext import err_text
 from .realm import supports_checkin
-from .upstreamerrors import AUTH_REASONS
+from .upstreamerrors import AUTH_REASONS, retry_seconds
 
 logger = logging.getLogger(__name__)
 _AUTH_BY_REASON = {reason: kind for kind, reason in AUTH_REASONS.items()}
@@ -2256,15 +2256,29 @@ async def get_upstream_stats() -> dict:
 
 
 async def get_models() -> tuple[bool, list | dict]:
+    """只接收模型列表，不将异常原文、响应正文或 URL 带入面板诊断。"""
     try:
         async with config.http_client(15, connect=3) as client:
-            resp = await client.get(f'{config.WB2API_BASE}/v1/models', headers=_auth_headers())
-        if resp.status_code >= 400:
-            return False, {'error': f'上游返回 {resp.status_code}'}
+            resp = await client.get(f'{config.WB2API_BASE}/v1/models', headers=_auth_headers(),
+                                    follow_redirects=False)
+    except Exception:  # noqa: BLE001
+        return False, {'error': '无法连接上游模型接口'}
+    if resp.status_code != 200:
+        error = {'error': f'上游返回 {resp.status_code}', 'status': resp.status_code}
+        if wait := retry_seconds(resp.headers):
+            error['retry_after'] = wait
+        return False, error
+    try:
         body = resp.json()
-        return True, body.get('data', body)
-    except Exception as exc:  # noqa: BLE001
-        return False, {'error': _err_text(exc)}
+    except (ValueError, RecursionError):
+        body = None
+    if isinstance(body, dict):
+        # 错误信封有时也带 data，不能据此展示一份未确认的目录。
+        ok = not body.get('error') and body.get('success', True) is True and str(body.get('code', 0)) in ('0', '200')
+        body = body.get('data') if ok else None
+    if not isinstance(body, list):
+        return False, {'error': '上游模型响应格式异常', 'code': 'invalid_response'}
+    return True, body
 
 
 def models_source(items: list) -> str:

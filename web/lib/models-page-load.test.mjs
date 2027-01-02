@@ -50,6 +50,7 @@ async function setup(t) {
     react: React, 'react/jsx-runtime': runtime,
     'next/link': {default: element('a')},
     'lucide-react': new Proxy({}, {get: () => icon}),
+    '@/lib/i18n': {tp: text},
     '@/lib/i18n/provider': {useT: () => text},
     '@/lib/realm-context': {useRealm: () => ({realm, label: realm})},
     '@/lib/utils': {cn: (...args) => args.filter(Boolean).join(' ')},
@@ -108,16 +109,19 @@ async function setup(t) {
 test('unavailable catalog is a load failure, not an empty catalog; retry can recover to a genuine empty result', async t => {
   const s = await setup(t);
   assert.ok(s.doc.querySelector('[data-skeleton]'));
+  assert.ok(s.doc.querySelector('header button').disabled);
   assert.equal(s.doc.querySelector('[data-empty]'), null);
   await s.resolve(catalog('none', [], ['model service temporarily unavailable']));
   assert.ok(s.doc.querySelector('[role="alert"]'), 'HTTP 200 source:none must render a load error');
   assert.equal(s.doc.querySelector('[data-empty]'), null);
   assert.equal(s.doc.querySelector('[data-stat]'), null, 'unavailable is not a zero-model count');
   assert.match(s.doc.querySelector('details').textContent, /model service temporarily unavailable/);
+  assert.ok(s.doc.querySelector('a[href="/accounts"]'));
+  assert.ok(s.doc.querySelector('a[href="/settings/upstream"]'));
   await s.click('state.retry');
   assert.deepEqual(s.calls.map(({realm, force}) => ({realm, force})), [
-    {realm: 'cn', force: false}, {realm: 'cn', force: false},
-  ], 'existing retry keeps its original request parameters');
+    {realm: 'cn', force: false}, {realm: 'cn', force: true},
+  ], 'a deliberate retry asks the server to bypass the negative cache');
   await s.resolve(catalog());
   assert.equal(s.doc.querySelector('[role="alert"]'), null);
   assert.match(s.doc.querySelector('[data-empty]').textContent, /models.noModels/);
@@ -159,6 +163,7 @@ test('transport failures, fallback success and realm changes keep their distinct
   await s.click('models.refetch');
   await s.reject();
   assert.ok(s.doc.querySelector('[role="status"]'));
+  assert.equal(s.doc.querySelector('details'), null, 'stale diagnostics must not be attributed to a transport error');
   assert.match(s.doc.querySelector('table').textContent, /fallback-model/);
   await s.switchRealm('global');
   assert.ok(s.doc.querySelector('[data-skeleton]'));
@@ -180,9 +185,66 @@ test('a late unavailable response from the previous realm does not replace the c
 });
 
 
-test('failed-refresh text is available in every supported locale', () => {
+test('switching realm while a manual refresh runs consumes force once and suppresses obsolete toasts', async t => {
+  const s = await setup(t);
+  await s.resolve(catalog('tencent', [model('old')]));
+  await s.click('models.refetch');
+  await s.switchRealm('global');
+  assert.deepEqual(s.calls.map(c => [c.realm, c.force]), [['cn', false], ['cn', true], ['global', false]]);
+  await s.resolve(catalog('tencent', [model('new')]));
+  await s.resolve(catalog('none', [], ['previous edition']), 1);
+  assert.match(s.doc.querySelector('table').textContent, /new/);
+  assert.ok(s.notices.some(n => n[0] === 'dismiss'));
+  assert.equal(s.notices.some(n => n[0] === 'ok' || n[0] === 'err'), false);
+});
+
+test('cached refusals report the wait and a later retry clears both messages', async t => {
+  const s = await setup(t);
+  await s.resolve({...catalog('none', [], ['try later']), cached: true, retry_after: 75});
+  assert.match(s.doc.body.textContent, /models.refetchCached/);
+  assert.match(s.doc.body.textContent, /models.retryAfter/);
+  await s.click('state.retry');
+  await s.resolve(catalog('tencent', [model('ready')]));
+  assert.doesNotMatch(s.doc.body.textContent, /models.refetchCached|models.retryAfter|try later/);
+});
+
+test('partial data discloses its source and cached results cannot announce a fresh update', async t => {
+  const s = await setup(t);
+  const partial = {...catalog('tencent', [model('current')], ['one endpoint unavailable']),
+    partial: true, builtin_media: true, retry_after: 90};
+  await s.resolve(partial);
+  assert.match(s.doc.body.textContent, /models.partialNote/);
+  assert.match(s.doc.body.textContent, /models.builtinMediaNote/);
+  assert.match(s.doc.body.textContent, /models.retryAfter/);
+  await s.click('models.refetch');
+  await s.resolve({...partial, cached: true, cache_age: 5, retry_after: 85});
+  assert.equal(s.notices.some(n => n[0] === 'ok'), false);
+  assert.ok(s.notices.some(n => n[0] === 'info' && n[1] === 'models.refetchCached'));
+  await s.click('models.refetch');
+  await s.resolve(catalog('tencent', [model('updated')]));
+  assert.doesNotMatch(s.doc.body.textContent, /models.partialNote|models.retryAfter|one endpoint unavailable/);
+  assert.ok(s.notices.some(n => n[0] === 'ok'));
+});
+
+test('malformed replies and absent diagnostics keep the retry action usable', async t => {
+  const s = await setup(t);
+  for (const result of [{source: 'none'}, {...catalog(), models: null}, catalog('tencent', [null]),
+    {...catalog(), summary: {}}, {source: 'none', errors: [{secret: 'private'}]}]) {
+    await s.resolve(result);
+    assert.ok(s.doc.querySelector('[role="alert"]'));
+    assert.equal(s.doc.querySelector('[data-stat]'), null);
+    assert.equal(s.doc.querySelector('details'), null);
+    await s.click('state.retry');
+  }
+  await s.resolve(catalog('tencent', [model('recovered')]));
+  assert.match(s.doc.querySelector('table').textContent, /recovered/);
+});
+
+test('refresh and troubleshooting text is available in every supported locale', () => {
   for (const locale of ['zh-CN', 'zh-TW', 'en', 'ja', 'ko']) {
-    const {models} = JSON.parse(readFileSync(new URL(`./i18n/locales/${locale}.json`, import.meta.url), 'utf8'));
-    assert.ok(models.refetchFailedHint?.trim(), `${locale} must explain the failed update`);
+    const {models, phrases} = JSON.parse(readFileSync(new URL(`./i18n/locales/${locale}.json`, import.meta.url), 'utf8'));
+    for (const key of ['refetchFailedHint', 'refetchCached', 'refetchStale', 'emptyNote', 'partialNote',
+      'builtinMediaNote', 'retryAfter']) assert.ok(models[key]?.trim(), `${locale} must include ${key}`);
+    if (locale !== 'zh-CN') assert.ok(phrases['上游 /v1/models 返回空列表，请检查网关是否已加载可用账号']);
   }
 });
