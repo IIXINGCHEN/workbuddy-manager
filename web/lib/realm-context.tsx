@@ -4,6 +4,7 @@ import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useS
 
 import {t as translate} from './i18n';
 import {useI18n} from './i18n/provider';
+import type {RoutingSessionDraft} from './account-routing';
 
 /**
  * 版本（realm）切换。
@@ -33,12 +34,15 @@ interface RealmCtx {
    * 丢失草稿，因此先确认再真正切换；其它页面默认不注册，行为不变。
    */
   setRealmGuard: (guard: ((next: Realm, proceed: () => void) => boolean) | null) => void;
+  /** 站内切页时保留编排草稿，注销或重新验证身份使布局卸载时自动释放。 */
+  routingDrafts: Map<string, RoutingSessionDraft>;
 }
 
 const Ctx = createContext<RealmCtx | null>(null);
 
 export function RealmProvider({children}: {children: React.ReactNode}) {
   const [realm, setRealmState] = useState<Realm>('cn');
+  const [routingDrafts] = useState(() => new Map<string, RoutingSessionDraft>());
   const {t} = useI18n();
   const realmGuardRef = useRef<((next: Realm, proceed: () => void) => boolean) | null>(null);
 
@@ -72,8 +76,8 @@ export function RealmProvider({children}: {children: React.ReactNode}) {
   }, []);
 
   const value = useMemo<RealmCtx>(
-    () => ({realm, setRealm, setRealmGuard, label: realm === 'global' ? t('realm.global') : t('realm.cn')}),
-    [realm, setRealm, setRealmGuard, t],
+    () => ({realm, setRealm, setRealmGuard, routingDrafts, label: realm === 'global' ? t('realm.global') : t('realm.cn')}),
+    [realm, setRealm, setRealmGuard, routingDrafts, t],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  accountRoutingPatch,
+  confirmedPriorities,
+  DEFAULT_ACCOUNT_ROUTING,
+  parseAccountAffinityTtl,
+  parseAccountWeightInput,
+  previewAccountTier,
+  readAccountRoutingPolicy,
   buildAccountTiers,
   canStepAccountPriority,
   clampAccountPriority,
@@ -18,6 +25,58 @@ import {
 
 const member = (file, priority, weight = 1, enabled = true) => ({
   file, uid: file, nickname: file, credits: null, weight, priority, enabled, health: 'healthy',
+});
+
+test('weights and TTL reject invalid text without silently changing a value', () => {
+  for (const value of ['', ' ', '0x10', '1e1', '0', '-2', '0.09', '100.1', 'NaN']) {
+    assert.equal(parseAccountWeightInput(value), null);
+  }
+  assert.equal(parseAccountWeightInput(' .1 '), 0.1);
+  assert.equal(parseAccountWeightInput('100'), 100);
+  for (const value of ['', '1.5', '-120', '12 seconds', '86401', '1e3']) {
+    assert.equal(parseAccountAffinityTtl(value), null);
+  }
+  assert.equal(parseAccountAffinityTtl('0'), 0);
+  assert.equal(parseAccountAffinityTtl('86400'), 86400);
+});
+
+test('fail-closed preview cannot fall back while the top configured tier is unavailable', () => {
+  const levels = [
+    {priority: 0, members: []},
+    {priority: -10, members: [{...member('first', -10), health: 'cooling'}]},
+    {priority: -20, members: [member('backup', -20)]},
+  ];
+  assert.equal(previewAccountTier(levels, 'tier_fallback'), -20);
+  assert.equal(previewAccountTier(levels, 'fail_closed'), null);
+  levels[1].members = [];
+  assert.equal(previewAccountTier(levels, 'fail_closed'), -20);
+});
+
+test('policy only submits changed fields and refuses malformed success responses', () => {
+  const loaded = {...DEFAULT_ACCOUNT_ROUTING, mirrored: true, reload_hint: 'manual'};
+  assert.deepEqual(readAccountRoutingPolicy(loaded), DEFAULT_ACCOUNT_ROUTING);
+  assert.deepEqual(accountRoutingPatch(loaded, {...loaded, affinity: false, affinity_ttl_seconds: 0}),
+    {affinity: false, affinity_ttl_seconds: 0});
+  for (const response of [null, '<html>', {}, {ok: true}, {...loaded, ok: false}, {...loaded, affinity: 'false'},
+    {...loaded, failover: undefined}, {...loaded, affinity_ttl_seconds: -1}, {...loaded, strategy: 'unknown'}]) {
+    assert.equal(readAccountRoutingPolicy(response), null);
+  }
+});
+
+test('priority acknowledgements must be unique, scoped, explicit and consistent', () => {
+  const items = [{file: 'a.json', expected_uid: 'alpha', priority: 0}];
+  const good = {ok: true, file: 'a.json', uid: 'alpha', priority: 0};
+  const valid = {ok: true, saved: 1, results: [good]};
+  assert.deepEqual([...confirmedPriorities(items, valid)], ['a.json']);
+  for (const malformed of [null, {}, {ok: false}, {...valid, ok: false}, {...valid, saved: 0},
+    {...valid, results: [good, good]}, {...valid, results: [null]}, {...valid, results: []},
+    ...[{file: 'b.json'}, {uid: 'beta'}, {priority: -20}, {ok: 'true'}, {priority: undefined}]
+      .map(patch => ({...valid, results: [{...good, ...patch}]}))]) {
+    assert.equal(confirmedPriorities(items, malformed).size, 0);
+  }
+  const mixed = {...valid, ok: false, results: [good, {ok: false, file: 'b.json'}]};
+  assert.deepEqual([...confirmedPriorities([...items, {file: 'b.json', expected_uid: 'beta', priority: 3}], mixed)],
+    ['a.json']);
 });
 
 test('buildAccountTiers orders descending and groups same priority', () => {
@@ -70,7 +129,7 @@ test('draft changes validate and report', () => {
   const changes = collectAccountRoutingChanges(saved, draft, members);
   assert.deepEqual(changes.map((c) => c.kind).sort(), ['enabled', 'priority', 'weight']);
   assert.equal(validateAccountRoutingPolicy({strategy: 'weighted_round_robin', affinity: true, affinity_ttl_seconds: 1800}), null);
-  assert.equal(validateAccountRoutingPolicy({strategy: 'bogus'}), 'strategy 无效');
+  assert.equal(validateAccountRoutingPolicy({strategy: 'bogus'}), 'accountRouting.policyInvalid');
 });
 
 

@@ -25,6 +25,8 @@ export interface Account {
   weight?: number;
   /** 账号路由优先级（账号路由编排）：默认 0，范围 -1000..1000；只在最高可用层内选号。 */
   priority?: number;
+  /** 已确认上游为同一身份加载的优先级。 */
+  active_priority?: number;
   /** 仅该账号的转发余额下限。未配置或 0 时沿用全池策略。 */
   credit_reserve?: number;
   /** 上游已加载的值。旧上游或未入池的账号可能没有这项。 */
@@ -423,18 +425,15 @@ export interface ChatProxyState {
   effective_source?: 'upstream' | 'config' | null;
   /** config.json 中写入的值（与 inference_direct 不一致时说明被环境变量覆盖） */
   config_inference_direct?: boolean | null;
+  /** 面板本地分组的实际推理出口，可能受流量分类策略或环境变量影响。 */
+  local_inference_mode?: 'direct' | 'proxy' | 'inherit' | null;
   reload_scheduled?: boolean;
   reload_hint?: 'manual' | 'unknown';
   pending_reload?: boolean;
 }
 
 /** 账号路由编排的网关策略（settings.account_routing）。 */
-export interface AccountRoutingConfig {
-  strategy: 'round_robin' | 'weighted_round_robin' | 'priority_fill';
-  affinity: boolean;
-  affinity_ttl_seconds: number;
-  failover: 'fail_closed' | 'tier_fallback';
-}
+export type {AccountRoutingConfig, AccountRoutingResponse} from './account-routing';
 
 export interface ProxySettings {
   http_proxy: string;

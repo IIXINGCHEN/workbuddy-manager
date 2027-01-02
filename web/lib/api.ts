@@ -3,6 +3,9 @@ import {BASE_PATH} from './base-path';
 import {t, tp} from './i18n';
 import type {Realm} from './realm-context';
 import type {
+  AccountPriorityItem, AccountPriorityResult, AccountRoutingConfig, AccountRoutingIdentity, AccountRoutingResponse,
+} from './account-routing';
+import type {
   Account,
   AccountsResponse,
   RefreshPlan,
@@ -374,22 +377,17 @@ export const accountApi = {
    * 写的是上游 auth 文件顶层 `weight`（不是本端库）：选号发生在上游，它必须能读到。
    * 后端会顺带请求重载上游 —— 权重和线路一样是**加载时**解析进内存的。
    */
-  setWeight: (filename: string, weight: number, upstreamId?: number | null) =>
-    put<{ok: boolean; weight: number; reload_triggered: boolean}>(
-      `/api/accounts/${encodeURIComponent(filename)}/weight` + groupQs(upstreamId), {weight}),
+  setWeight: (filename: string, weight: number, upstreamId?: number | null, expected?: AccountRoutingIdentity, reload?: boolean) =>
+    put<{ok: boolean; file: string; weight: number; reload_triggered: boolean}>(
+      `/api/accounts/${encodeURIComponent(filename)}/weight` + groupQs(upstreamId), {weight, ...expected, reload}),
   setPriority: (filename: string, priority: number, upstreamId?: number | null) =>
     put<{ok: boolean; file: string; priority: number; reload_triggered: boolean}>(
       `/api/accounts/${encodeURIComponent(filename)}/priority` + groupQs(upstreamId), {priority}),
-  savePriorities: (
-    items: {file: string; priority: number}[],
-    upstreamId?: number | null,
-  ) => put<{
-    ok: boolean; saved: number; reload_triggered: boolean;
-    results: {ok: boolean; file: string; uid?: string; priority?: number; error?: string}[];
-  }>('/api/accounts/priorities', {items, upstream_id: upstreamId ?? undefined}),
-  routingConfig: () => get<import('./types').AccountRoutingConfig>('/api/accounts/routing'),
-  saveRoutingConfig: (body: Partial<import('./types').AccountRoutingConfig>) =>
-    put<import('./types').AccountRoutingConfig>('/api/accounts/routing', body),
+  savePriorities: (items: AccountPriorityItem[], upstreamId?: number | null) =>
+    put<AccountPriorityResult>('/api/accounts/priorities', {items, upstream_id: upstreamId ?? undefined}),
+  routingConfig: () => get<AccountRoutingResponse>('/api/accounts/routing'),
+  saveRoutingConfig: ({strategy, affinity, affinity_ttl_seconds, failover}: Partial<AccountRoutingConfig>) =>
+    put<AccountRoutingResponse>('/api/accounts/routing', {strategy, affinity, affinity_ttl_seconds, failover}),
   setCreditReserve: (file: string, points: number, upstreamId?: number | null, expectedUid?: string) =>
     put<{ok: boolean; file: string; credit_reserve: number; changed?: boolean; reload_triggered?: boolean}>(
       `/api/accounts/${encodeURIComponent(file)}/credit-reserve` + groupQs(upstreamId),
@@ -509,10 +507,10 @@ export const accountApi = {
       `/api/accounts/${encodeURIComponent(file)}/move${groupQs(upstreamId)}`,
       {to_upstream_id: toUpstreamId}),
   /** 上游状态位和改名停用对自动任务的影响不同，以服务端的实际操作为准。 */
-  setDisabled: (file: string, disabled: boolean, upstreamId?: number | null) =>
+  setDisabled: (file: string, disabled: boolean, upstreamId?: number | null, expected?: AccountRoutingIdentity) =>
     post<{ok: boolean; file: string; disabled: boolean; changed: boolean; via?: 'manual_disabled' | 'rename';
           reload_triggered: boolean; message: string}>(
-      `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
+      `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled, ...expected}),
   /**
    * 批量临时停用 / 启用账号（issue #553）。
    *

@@ -29,33 +29,24 @@ function stepTargetPriority(
   const visible = new Set<number>([...ACCOUNT_PRIORITY_LEVELS, clampAccountPriority(current)]);
   // 渲染层级按“生效优先级”（草稿优先于已保存成员值）计算；不能把成员旧值
   // 也并入可见层级，否则最后一个成员移走后的自定义层会变成幽灵层。
-  const memberFiles = new Set<string>();
   for (const member of members) {
-    memberFiles.add(member.file);
     const effective = draft[member.file] !== undefined
       ? draft[member.file] : member.priority;
     visible.add(clampAccountPriority(effective));
   }
-  for (const [file, value] of Object.entries(draft)) {
-    if (memberFiles.has(file)) {
-      visible.add(clampAccountPriority(value));
-    }
-  }
   const levels = [...visible].sort((a, b) => b - a);
-  const topFixed = Math.max(...ACCOUNT_PRIORITY_LEVELS);
-  if (direction === 'up') {
-    const higher = levels.filter((p) => p > current);
-    if (higher.length > 0) return higher[higher.length - 1];
-    // 顶部即是固定 0 层且没有自定义更高层时不再上移；自定义正优先级（如 50）
-    // 仍可继续 +10 直到 1000。
-    if (current === topFixed) return null;
-    if (current >= ACCOUNT_PRIORITY_BOUNDS.max) return null;
-    return Math.min(ACCOUNT_PRIORITY_BOUNDS.max, current + 10);
-  }
-  const lower = levels.filter((p) => p < current);
-  if (lower.length > 0) return lower[0];
-  if (current <= ACCOUNT_PRIORITY_BOUNDS.min) return null;
-  return Math.max(ACCOUNT_PRIORITY_BOUNDS.min, current - 10);
+  return adjacentAccountPriorities(levels, levels.indexOf(current))[direction];
+}
+
+/** 渲染时直接复用已排序的可见层级，避免每个按钮都遍历整组账号。 */
+export function adjacentAccountPriorities(levels: readonly number[], index: number) {
+  const p = levels[index];
+  return {
+    up: levels[index - 1] ?? (p > 0 && p < ACCOUNT_PRIORITY_BOUNDS.max
+      ? Math.min(ACCOUNT_PRIORITY_BOUNDS.max, p + 10) : null),
+    down: levels[index + 1] ?? (p > ACCOUNT_PRIORITY_BOUNDS.min
+      ? Math.max(ACCOUNT_PRIORITY_BOUNDS.min, p - 10) : null),
+  };
 }
 
 export interface AccountRoutingConfig {
@@ -63,6 +54,34 @@ export interface AccountRoutingConfig {
   affinity: boolean;
   affinity_ttl_seconds: number;
   failover: AccountRoutingFailover;
+}
+
+export interface AccountRoutingResponse extends AccountRoutingConfig {
+  mirrored?: boolean;
+  reload_scheduled?: boolean;
+  reload_hint?: 'manual' | 'unknown';
+}
+
+export interface AccountRoutingIdentity {
+  expected_uid: string;
+  expected_realm: 'cn' | 'global';
+  expected_enterprise_id: string;
+}
+
+export type RoutingEdit = {priority?: number; weight?: number};
+
+/** 仅在已登录的布局中留存。键包括分组与版本，值不含凭据或余额。 */
+export interface RoutingSessionDraft {
+  groupId: number | null;
+  realm: 'cn' | 'global';
+  edits: Map<string, RoutingEdit>;
+  policy: AccountRoutingConfig | null;
+  savedPolicy: AccountRoutingConfig | null;
+  ttl: string;
+}
+
+export function routingScope(groupId: number | null, realm: 'cn' | 'global'): string {
+  return `${groupId ?? 'default'}:${realm}`;
 }
 
 export const DEFAULT_ACCOUNT_ROUTING: AccountRoutingConfig = {
@@ -139,6 +158,20 @@ export function parseAccountPriorityInput(value: string): number | null {
   return n;
 }
 
+export function parseAccountWeightInput(value: string): number | null {
+  const text = value.trim();
+  if (!/^(?:\d+\.?\d*|\.\d+)$/.test(text)) return null;
+  const n = Number(text);
+  return n >= ACCOUNT_WEIGHT_BOUNDS.min && n <= ACCOUNT_WEIGHT_BOUNDS.max ? n : null;
+}
+
+export function parseAccountAffinityTtl(value: string): number | null {
+  const text = value.trim();
+  if (!/^\d+$/.test(text)) return null;
+  const n = Number(text);
+  return n <= 86400 ? n : null;
+}
+
 export function clampAccountWeight(value: unknown): number {
   if (typeof value === 'boolean') return 1;
   if (typeof value === 'string') {
@@ -151,8 +184,8 @@ export function clampAccountWeight(value: unknown): number {
 }
 
 /** Build descending priority tiers. Missing priority means layer 0. */
-export function buildAccountTiers(members: readonly AccountRoutingMember[]): AccountRoutingTier[] {
-  const byPriority = new Map<number, AccountRoutingMember[]>();
+export function buildAccountTiers<T extends AccountRoutingMember>(members: readonly T[]) {
+  const byPriority = new Map<number, T[]>();
   for (const member of members) {
     const priority = clampAccountPriority(member.priority);
     const list = byPriority.get(priority);
@@ -177,6 +210,18 @@ export function accountTierLabel(priority: number): {kind: 'primary' | 'backup' 
   if (p === -20) return {kind: 'backup', index: 1};
   if (p === -30) return {kind: 'backup', index: 2};
   return {kind: 'custom', index: 0};
+}
+
+/** 预览只使用可见账号。固定的空层不是已配置层，不能阻止备用层成为首层。 */
+export function previewAccountTier(
+  tiers: readonly AccountRoutingTier[], failover: AccountRoutingFailover,
+): number | null {
+  for (const tier of tiers) {
+    if (!tier.members.length) continue;
+    if (tier.members.some((m) => m.enabled && m.health === 'healthy')) return tier.priority;
+    if (failover === 'fail_closed') break;
+  }
+  return null;
 }
 
 export function accountWeightPercentages(
@@ -253,11 +298,11 @@ export function validateAccountRoutingDraft(
   for (const member of members) {
     const p = draft.priorities[member.file] ?? clampAccountPriority(member.priority);
     if (!Number.isInteger(p) || p < ACCOUNT_PRIORITY_BOUNDS.min || p > ACCOUNT_PRIORITY_BOUNDS.max) {
-      return `账号 ${member.nickname || member.uid} 的优先级需在 -1000~1000 之间`;
+      return 'accountRouting.priorityInvalid';
     }
     const w = draft.weights[member.file] ?? member.weight;
     if (!Number.isFinite(w) || w <= 0 || w < ACCOUNT_WEIGHT_BOUNDS.min || w > ACCOUNT_WEIGHT_BOUNDS.max) {
-      return `账号 ${member.nickname || member.uid} 的权重需在 0.1~100 之间`;
+      return 'accountRouting.weightInvalid';
     }
   }
   return null;
@@ -287,14 +332,66 @@ export function collectAccountRoutingChanges(
 export function validateAccountRoutingPolicy(patch: Partial<AccountRoutingConfig>): string | null {
   if (patch.strategy !== undefined &&
       !['round_robin', 'weighted_round_robin', 'priority_fill'].includes(patch.strategy)) {
-    return 'strategy 无效';
+    return 'accountRouting.policyInvalid';
   }
-  if (patch.affinity !== undefined && typeof patch.affinity !== 'boolean') return 'affinity 无效';
+  if (patch.affinity !== undefined && typeof patch.affinity !== 'boolean') return 'accountRouting.policyInvalid';
   if (patch.affinity_ttl_seconds !== undefined &&
       (!Number.isInteger(patch.affinity_ttl_seconds) || patch.affinity_ttl_seconds < 0 || patch.affinity_ttl_seconds > 86400)) {
-    return '亲和性 TTL 需在 0~86400 秒之间';
+    return 'accountRouting.affinityTtlInvalid';
   }
   if (patch.failover !== undefined &&
-      !['fail_closed', 'tier_fallback'].includes(patch.failover)) return 'failover 无效';
+      !['fail_closed', 'tier_fallback'].includes(patch.failover)) return 'accountRouting.policyInvalid';
   return null;
+}
+
+/** 不能把缺字段、错误页或失败回执补成一份“成功”的默认配置。 */
+export function readAccountRoutingPolicy(value: AccountRoutingResponse): AccountRoutingConfig | null {
+  if (!value || typeof value !== 'object' || ('ok' in value && value.ok !== true)
+      || 'error' in value || typeof value.strategy !== 'string' || typeof value.affinity !== 'boolean'
+      || !Number.isInteger(value.affinity_ttl_seconds) || typeof value.failover !== 'string'
+      || validateAccountRoutingPolicy(value)) return null;
+  const {strategy, affinity, affinity_ttl_seconds, failover} = value;
+  return {strategy, affinity, affinity_ttl_seconds, failover};
+}
+
+export function sameRoutingPolicy(a: AccountRoutingConfig, b: AccountRoutingConfig): boolean {
+  return a.strategy === b.strategy && a.affinity === b.affinity
+    && a.affinity_ttl_seconds === b.affinity_ttl_seconds && a.failover === b.failover;
+}
+
+export function accountRoutingPatch(saved: AccountRoutingConfig, draft: AccountRoutingConfig): Partial<AccountRoutingConfig> {
+  return {
+    ...(draft.strategy !== saved.strategy && {strategy: draft.strategy}),
+    ...(draft.affinity !== saved.affinity && {affinity: draft.affinity}),
+    ...(draft.affinity_ttl_seconds !== saved.affinity_ttl_seconds && {affinity_ttl_seconds: draft.affinity_ttl_seconds}),
+    ...(draft.failover !== saved.failover && {failover: draft.failover}),
+  };
+}
+
+export type AccountPriorityItem = {file: string; priority: number} & AccountRoutingIdentity;
+export interface AccountPriorityResult {
+  ok: boolean;
+  saved: number;
+  reload_triggered: boolean;
+  results: {ok: boolean; file: string; uid?: string; priority?: number; error?: string; changed?: boolean}[];
+}
+
+/** 只接收与请求逐条匹配的回执。部分成功时 ok=false，失败项保留供重试。 */
+export function confirmedPriorities(items: readonly AccountPriorityItem[], response: AccountPriorityResult): Set<string> {
+  const accepted = new Set<string>();
+  if (!response || typeof response.ok !== 'boolean' || !Array.isArray(response.results)) return accepted;
+  const replies = new Map<string, AccountPriorityResult['results'][number] | null>();
+  for (const row of response.results) {
+    if (row && typeof row.file === 'string') replies.set(row.file, replies.has(row.file) ? null : row);
+  }
+  for (const item of items) {
+    const row = replies.get(item.file);
+    if (row?.ok === true && row.uid === item.expected_uid && row.priority === item.priority) accepted.add(item.file);
+  }
+  // 总数、逐条回执或整体结果相互矛盾时，不能把整批视为成功。
+  if (response.saved !== response.results.filter((r) => r?.ok === true).length
+      || (accepted.size === items.length && (!response.ok || response.results.length !== items.length))) {
+    accepted.clear();
+  }
+  return accepted;
 }

@@ -14,6 +14,7 @@ test('pending save displays saved config target instead of stale runtime value',
   const view = chatProxyDisplay(state);
   assert.equal(view.checked, false, '开关应显示已保存的目标（关闭），而非旧运行期值');
   assert.equal(view.usesSocks, false);
+  assert.equal(view.runtimeUsesSocks, true, 'show the actual runtime separately during reload');
   assert.equal(view.pending, true);
   assert.equal(view.showEnvOverride, false, 'pending 期间不误报环境变量覆盖');
   assert.equal(shouldPollChatProxy(state), true);
@@ -37,12 +38,14 @@ test('after reload completes runtime value wins and env override warning returns
   const overridden = {...committed, config_inference_direct: false, inference_direct: true};
   const warn = chatProxyDisplay(overridden);
   assert.equal(warn.pending, false);
+  assert.equal(warn.checked, true, 'keep editing the stored switch when upstream overrides it');
+  assert.equal(warn.runtimeUsesSocks, false);
   assert.equal(warn.showEnvOverride, true);
 });
 
 test('null/loading state stays unchecked and does not poll', () => {
   assert.deepEqual(chatProxyDisplay(null), {
-    checked: false, usesSocks: null, pending: false, showEnvOverride: false,
+    checked: false, usesSocks: null, runtimeUsesSocks: null, pending: false, showEnvOverride: false,
   });
   assert.equal(shouldPollChatProxy(null), false);
 });
