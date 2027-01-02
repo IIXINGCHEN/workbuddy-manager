@@ -149,7 +149,7 @@ async def read_effective_state() -> dict:
 
 
 async def effective_state_after_save(
-    saved: dict, *, probe: object = None,
+    saved: dict, *, probe: object = None, saved_stamp: tuple | None = None,
 ) -> dict:
     """保存后返回面板开关的真实生效状态（而不是只回显刚写入文件的配置值）。
 
@@ -161,13 +161,21 @@ async def effective_state_after_save(
     saved = dict(saved or {})
     if not saved.get('available'):
         return saved
+    stamp = saved_stamp or config._inference_config_stamp()
     status = probe
-    if status is None:
+    if status is None and stamp == config._inference_config_stamp():
         from . import wb2api
         try:
             status = await wb2api.get_status()
         except Exception:  # noqa: BLE001 —— 探测失败保留 config 值并标明来源
             status = None
+    if stamp != config._inference_config_stamp():
+        # 保存到重载、状态探测结束期间可能又有人改了配置。旧观察不能写入新配置的缓存。
+        current = read_state()
+        if current.get('config_inference_direct') is not saved.get('config_inference_direct'):
+            from . import wb2api
+            raise wb2api.UpstreamConfigConflict('聊天代理目标已被其他操作修改，请刷新页面后重新核对')
+        return current
     out = _with_effective(saved, status)
     out['config_inference_direct'] = saved.get('config_inference_direct', saved.get('inference_direct'))
     # 保存后运行期尚未追上刚写入的配置属于热重载等待窗口，不应误报为环境变量

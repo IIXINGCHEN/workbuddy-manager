@@ -290,6 +290,7 @@ async def save_chat_proxy(request: Request, body: dict = Body(...),
                     '有写权限（容器部署注意不要以 :ro 挂载）。')) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    saved_stamp = config._inference_config_stamp()
     security.audit(user, 'update_chat_proxy', '',
                    f"chat_uses_socks={state.get('chat_uses_socks')}；"
                    f"inference_direct={state.get('inference_direct')}；来源 {client_ip(request)}")
@@ -297,7 +298,10 @@ async def save_chat_proxy(request: Request, body: dict = Body(...),
     # 上游热重载前（单文件挂载/等待 5s/环境变量覆盖）运行期实际值可能与刚写入的
     # config 不同；返回运行期生效状态与 config 值，避免前端把“写入成功”误报成
     # “已生效”。
-    effective = await chatproxy.effective_state_after_save(state)
+    try:
+        effective = await chatproxy.effective_state_after_save(state, saved_stamp=saved_stamp)
+    except wb2api.UpstreamConfigConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     chatproxy.note_saved_state(effective)
     # 首次探测失败也带等待标记，前端才会继续轮询。
     return {**chatproxy.display_state(effective), **result}

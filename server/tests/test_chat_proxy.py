@@ -496,6 +496,30 @@ class ChatProxyApiTest(unittest.TestCase):
         self.assertEqual(state['local_inference_mode'], 'proxy')
         self.assertEqual(state['effective_source'], 'upstream')
 
+    def test_put_cannot_reinstate_direct_after_a_newer_proxy_save(self):
+        def save_new_target():
+            data = json.loads(self.cfg.read_text())
+            data['upstream']['inference_direct'] = False
+            self.cfg.write_text(json.dumps(data))
+
+        for when in ('reload', 'probe'):
+            async def reload():
+                if when == 'reload':
+                    save_new_target()
+                return {}
+
+            async def probe():
+                if when == 'probe':
+                    save_new_target()
+                return {'connected': True, 'inference_direct': True}
+
+            with self.subTest(when=when), mock.patch('server.routers.proxies._chat_proxy_reload', reload), \
+                    mock.patch.object(wb2api, 'get_status', probe):
+                response = self.client.put('/api/settings/chat-proxy', json={'chat_uses_socks': False})
+                self.assertFalse(config.upstream_inference_direct())
+                self.assertEqual(response.status_code, 409)
+                self.assertIsNone(chatproxy._pending_config_direct)
+
     def test_put_only_reports_pending_when_runtime_differs(self):
         reload_mock = mock.AsyncMock(return_value={'reload_scheduled': True})
         with mock.patch('server.routers.proxies.reload.proxy_routes_changed', new=reload_mock), \
