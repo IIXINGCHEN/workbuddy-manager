@@ -278,7 +278,8 @@ def _stored_url(entry: object) -> str:
     return url if isinstance(url, str) and url.strip() else ''
 
 
-def _route_url(raw_url: str, stored: str) -> str:
+def normalize_edited_url(raw_url: str, stored: str) -> str:
+    """线路表、全局和更新代理统一校验脱敏回显与地址分隔符。"""
     # 兼容曾自动移除默认端口的旧配置。提交原脱敏串不应更改地址。
     if stored and raw_url == mask_url(stored):
         return stored
@@ -342,7 +343,7 @@ def upsert(name: object, url: object, *, weight: object = None,
         raise RouteError(f'线路 {clean_name!r} 已存在', 409)
     stored = _stored_url(table.get(clean_name))
     # 只改权重或启用状态时沿用原地址，即使该地址没有密码。
-    clean_url = stored if url is None and stored else _route_url(str(url or ''), stored)
+    clean_url = stored if url is None and stored else normalize_edited_url(str(url or ''), stored)
     item = _update_entry(table, clean_name, clean_url, weight=weight,
                          enabled=enabled, priority=priority)
     if item['changed']:
@@ -661,14 +662,14 @@ def _parse_import(text: str, entries: dict) -> tuple[dict[str, dict], list[str],
         try:
             # 协议中的冒号、认证信息中的等号都不是线路名分隔符。
             if re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', line):
-                unnamed.append(_route_url(line, ''))
+                unnamed.append(normalize_edited_url(line, ''))
                 continue
             match = re.match(r'^([^=\s:]+)(?:\s*[:=]\s*|\s+)(.*)$', line)
             if not match:
                 raise RouteError('请填写完整代理地址或 名字=地址')
             name = validate_name(match.group(1))
             taken.add(name)
-            url = _route_url(match.group(2).strip(), _stored_url(entries.get(name)))
+            url = normalize_edited_url(match.group(2).strip(), _stored_url(entries.get(name)))
             ok[name] = {'url': url}
         except RouteError as exc:
             problems.append(f'第 {lineno} 行：{exc}')

@@ -383,6 +383,21 @@ class BindingApiTest(_Base):
                 self.assertEqual(config.proxy_routing_config()['exit_concurrency'], 4)
         self.assertEqual(db.get_setting('proxy_routing'), {'account_mode': 'proxy', 'exit_concurrency': 4})
 
+    def test_only_empty_strings_can_clear_a_saved_proxy_address(self):
+        url = '/api/settings/proxy'
+        settings = {'http_proxy': 'http://p:1', 'update_proxy': 'http://q:2'}
+        self.assertEqual(self.client.put(url, json=settings).status_code, 200)
+        for key in settings:
+            for invalid in (False, None, [], {}, 0, 'http://name:123/secret@proxy.example:80'):
+                with self.subTest(key=key, invalid=invalid):
+                    result = self.client.put(url, json={key: invalid})
+                    self.assertEqual(result.status_code, 400)
+                    self.assertNotIn('secret', result.text)
+                    self.assertEqual(db.get_setting(key), settings[key])
+        self.assertEqual(self.client.put(url, json={'http_proxy': '', 'update_proxy': ''}).status_code, 200)
+        for key in settings:
+            self.assertEqual(db.get_setting(key), '')
+
     def test_delete_and_rename_follow_bindings(self) -> None:
         self.client.post('/api/proxy-routes/px-a/accounts',
                          json={'files': ['workbuddy-a.json'], 'bound': True})

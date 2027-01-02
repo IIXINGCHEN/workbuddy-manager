@@ -344,20 +344,16 @@ def save_proxy_settings(request: Request, body: dict = Body(...),
     for field, key in (('http_proxy', 'http_proxy'), ('update_proxy', 'update_proxy')):
         if field not in body:
             continue
-        raw = str(body.get(field) or '').strip()
+        if not isinstance(body[field], str):
+            raise HTTPException(status_code=400, detail=f'{field} 必须是代理地址字符串，传空串可清除')
+        raw = body[field].strip()
         if not raw:
             settings[key] = ''
             changed.append(f'{field}=清除')
             continue
         stored = str(db.get_setting(key, '') or '')
-        if routesvc.MASK in raw:
-            if not stored:
-                # 没存过密码时 `***` 无从还原：明确拒绝，而不是存进一个假地址
-                raise HTTPException(status_code=400,
-                                    detail=f'{field} 里还有 ***，请粘贴完整地址')
-            raw = routesvc.keep_secret(raw, stored)
         try:
-            value = routesvc.normalize_url(raw)
+            value = routesvc.normalize_edited_url(raw, stored)
         except routesvc.RouteError as exc:
             raise HTTPException(status_code=400, detail=f'{field} 无效：{exc}') from exc
         settings[key] = value
