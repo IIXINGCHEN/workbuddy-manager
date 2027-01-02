@@ -910,6 +910,7 @@
     "exportCcCodex": "cc-switch（Codex）",
     "exportZcode": "ZCode",
     "exportBtn": "导出",
+    "exportCodexCnHint": "生成的配置使用 OpenAI Responses 协议。目前不支持通过面板在 Codex 中使用 WorkBuddy 国内版账号。请在 Codex 中配置明确支持它的 API 服务。",
     "exportHint": "生成可粘贴到客户端配置里的片段。内容包含完整密钥，请妥善保存。",
     "exported": "配置片段已生成",
     "importTitle": "一键导入到本机",
@@ -1080,6 +1081,7 @@
     "hintDisabled": "账号已停用。请先在账号页查看停用原因，确认是否需要管理员处理。",
     "hintReserve": "这条记录没有具体原因。请核对账号的通用可用积分和保留值。",
     "hintChannel": "本次请求未通过上游渠道校验。请使用官方支持的客户端。",
+    "hintChannelCodexCn": "上游在渠道校验时拒绝了这次请求。面板支持 Responses 协议转换，目前不支持在 Codex 中使用 WorkBuddy 国内版账号。请使用 WorkBuddy 官方客户端，或为 Codex 选择明确支持它的 API 服务。",
     "hintContentBlocked": "上游的安全策略拦截了这次请求。请核对请求内容，若有疑问可向服务方反馈。",
     "hintRejected": "上游拒绝了这次请求，未说明具体原因。请核对请求，或向服务方反馈。",
     "reserveSource": {

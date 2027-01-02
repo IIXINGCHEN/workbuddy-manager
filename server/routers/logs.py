@@ -183,6 +183,8 @@ def list_logs(
             'mapped_model': r['mapped_model'],
             'status': r['status'],
             'realm': r['realm'] or 'cn',
+            # 入口协议与按 User-Agent 分类的 channel 相互独立，转发时后者可能只识别到代理。
+            'protocol': r['protocol'] if r['protocol'] in ('chat', 'responses', 'anthropic', 'image', 'video') else None,
             'prompt_tokens': r['prompt_tokens'],
             'completion_tokens': r['completion_tokens'],
             'latency_ms': r['latency_ms'],

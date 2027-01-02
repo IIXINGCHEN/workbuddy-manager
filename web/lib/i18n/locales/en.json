@@ -943,6 +943,7 @@
     "exportCcCodex": "cc-switch (Codex)",
     "exportZcode": "ZCode",
     "exportBtn": "Export",
+    "exportCodexCnHint": "The exported configuration uses the OpenAI Responses API. The panel currently does not support using WorkBuddy China edition accounts with Codex. Choose an API provider that explicitly supports Codex.",
     "exportHint": "Generate a snippet to paste into your client settings. It contains the full key. Keep it private.",
     "exported": "Config snippet generated",
     "importTitle": "Import to this machine",
@@ -1113,6 +1114,7 @@
     "hintDisabled": "The account is disabled. Check the reason on the Accounts page to see whether an administrator needs to act.",
     "hintReserve": "No specific reason was recorded. Check the account’s available general credits and reserve setting.",
     "hintChannel": "The upstream service rejected this request during channel verification. Use an officially supported client.",
+    "hintChannelCodexCn": "The upstream service rejected this request during channel verification. The panel translates Responses requests. It currently does not support using WorkBuddy China edition accounts with Codex. Use the official WorkBuddy client or choose an API provider that explicitly supports Codex.",
     "hintContentBlocked": "The upstream security policy blocked this request. Review the content or contact the provider.",
     "hintRejected": "The upstream service rejected this request without giving a specific reason. Review the request or contact the provider.",
     "reserveSource": {

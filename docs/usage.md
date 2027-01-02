@@ -61,7 +61,13 @@
 
 #### 请求未通过渠道校验
 
-请改用服务方支持的官方客户端。明确拒绝会终止本次调用，已经收到部分输出时也可能看到失败。可在「请求日志」查看最终状态和脱敏原因。若发现重复请求，请一并核对调用方是否自动重试。
+**目前不支持通过面板在 Codex 中使用 WorkBuddy 国内版账号。** 面板可以转换 OpenAI Responses 请求，上游会单独校验调用渠道。请使用 WorkBuddy 官方客户端，或在 Codex 中选择明确支持它的 API 服务。
+
+在「请求日志」中打开对应的失败记录，展开「查看脱敏诊断」，按本次请求的错误码判断。客户端自动重试可能产生多条记录。
+
+- `codes` 含 `channel_check_rejected` 时，上游在渠道校验阶段拒绝了这次请求。无需为此反复切换模型或协议。旧日志里的 `11128` 也可能表示内容审核，需结合[同一错误中的说明](channel-check-console-fallback.md)判断。
+- HTTP 400 也可能来自本地参数校验或协议转换。例如，客户端在调用 `/v1/responses` 时收到 `error.code=invalid_tool_choice`，请检查 `tool_choice` 和工具定义。单看 HTTP 状态、接口名或「客户端渠道」一列无法确定原因。
+- 若同时看到 `http: 200` 和 `terminal_status: 400`，说明开流后收到了错误。单条 HTTP 200 记录无法证明客户端收到了完整回复或完成了工具调用。请对照客户端结果和流的最终事件。
 
 #### 有积分却显示「状态未知」
 
@@ -167,7 +173,7 @@ curl https://wb.example.com/v1/usage -H "Authorization: Bearer wbk_xxxxxxxx"
 
 ### 4. 下游接入
 
-完全兼容 OpenAI 协议，Base URL 指向本服务的 `/v1`：
+使用 OpenAI Chat Completions 时，将 Base URL 指向本服务的 `/v1`。
 
 ```bash
 curl https://wb.example.com/v1/chat/completions \
@@ -202,7 +208,9 @@ for chunk in resp:
 > 流式请求会自动注入 `stream_options.include_usage=true`，以便精确统计 Token 消耗。
 
 <details>
-<summary><b>OpenAI Responses API（Codex / DeepSeek Harness 等）</b></summary>
+<summary><b>OpenAI Responses API 与客户端兼容性</b></summary>
+
+> 面板支持 Responses 协议，**目前不支持通过面板在 Codex 中使用 WorkBuddy 国内版账号**。导出 cc-switch 配置也不会改变上游的客户端要求。遇到 `channel_check_rejected` 时，参见[请求未通过渠道校验](#请求未通过渠道校验)。
 
 本服务同时提供 Responses 协议（`/v1/responses`，SDK 的 `baseURL` 不含 `/v1`
 时也支持 `/responses`）。请求体用 `input` 而非 `messages`，`instructions` 承载

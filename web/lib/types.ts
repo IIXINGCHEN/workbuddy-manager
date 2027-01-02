@@ -846,6 +846,8 @@ export interface RequestLog {
   ts: number;
   /** 请求发生时日志记录的版本。旧接口未返回时不拿当前页面版本补填。 */
   realm?: 'cn' | 'global';
+  /** 入口协议，旧接口可能未提供。不能凭它推断具体客户端。 */
+  protocol?: 'chat' | 'responses' | 'anthropic' | 'image' | 'video' | null;
   key_id: number | null;
   key_name: string | null;
   ip: string;
