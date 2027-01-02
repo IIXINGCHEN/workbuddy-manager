@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, logsafe, upstreamsvc
 from ..services import streamdecode, upstreamerrors
-from ..services import egress, grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, spendguard, tap as tap_svc, tencent, upstreamtimeout
+from ..services import egress, grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, ratefallback, spendguard, tap as tap_svc, tencent, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -1996,19 +1996,16 @@ async def _chat(request: Request, upstream_path: str):
 
     if not stream:
         try:
-            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
-                if egress.route_of(client):
-                    egress.set_current_route(egress.route_of(client))
-                resp = await client.post(url, json=body, headers=up_headers)
+            resp, data, failure, mapped = await ratefallback.post_with_fallback(
+                upstream, url, body, up_headers,
+                key=key, mapped=mapped,
+                http_failure_fn=_http_failure,
+                timeout_fn=upstreamtimeout.read_timeout_seconds,
+            )
             first_byte_ms = int((time.time() - started) * 1000)
             latency = int((time.time() - started) * 1000)
-            usage = {}
-            try:
-                data = resp.json()
-                usage = data.get('usage') or {}
-            except Exception:
-                data = None
-            failure = _http_failure(resp, data)
+            raw_usage = data.get('usage') if isinstance(data, dict) else None
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
             if failure and failure.body is not data:
                 data, usage = failure.body, {}
             pt = int(usage.get('prompt_tokens') or 0)
@@ -2017,7 +2014,7 @@ async def _chat(request: Request, upstream_path: str):
             rec_status = failure.status if failure else resp.status_code
             rec_fields = _account_fields(resp, failure, backfill=backfill)
             rec_fields.setdefault('egress_route',
-                                  egress.route_of(client) or egress.hop_route_label(upstream))
+                                  egress.current_request_route() or egress.hop_route_label(upstream))
             _record(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error, False, usage=usage, effort=effort,
@@ -2053,22 +2050,15 @@ async def _chat(request: Request, upstream_path: str):
 
     # 流式转发
     try:
-        client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
-        if egress.route_of(client):
-            egress.set_current_route(egress.route_of(client))
-    except Exception as exc:  # noqa: BLE001 —— 出口策略错误也要回标准 502
-        diagnostic = _upstream_diagnostic(exc, upstream)
-        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
-                int((time.time() - started) * 1000), ua, diagnostic, True, effort=effort,
-                account_expected=False)
-        return _unavailable_response()
-    try:
-        req = client.build_request('POST', url, json=body, headers=up_headers)
-        resp = await client.send(req, stream=True)
+        client, resp, failure, chunks, mapped = await ratefallback.stream_with_fallback(
+            upstream, url, body, up_headers,
+            key=key, mapped=mapped,
+            handshake_fn=_stream_handshake,
+            timeout_fn=upstreamtimeout.read_timeout_seconds,
+        )
         first_byte_ms = int((time.time() - started) * 1000)
     except Exception as exc:  # noqa: BLE001
         diagnostic = _upstream_diagnostic(exc, upstream)
-        await client.aclose()
         latency = int((time.time() - started) * 1000)
         _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, effort=effort,
                 account_expected=backfill and _account_expected_after_error(exc))
@@ -2076,7 +2066,6 @@ async def _chat(request: Request, upstream_path: str):
 
     status_code = resp.status_code
     content_type = resp.headers.get('content-type', 'text/event-stream')
-    failure, chunks = await _stream_handshake(resp, client)
     account_fields = _account_fields(resp, failure, backfill=backfill)
     account_fields.setdefault('egress_route',
                               egress.route_of(client) or egress.hop_route_label(upstream))
