@@ -126,67 +126,31 @@ v2.13.2 配套上游。聊天服务和独立命令都读取 `url` 并跳过 `ena
 线路，账号的读取、写入及重载仍作用于当前选中的分组。
 
 
-## 流量分类路由与代理池（可选）
+## 分开设置账号任务和生成请求的出口
 
-「API 推理」与「账号类流量」可以分别配置出口策略，不再是全有全无。两者都默认
-`inherit`（沿用上面叙述的绑定 → 代理池 → 全局 → 直连顺序），升级不会改变现有部署。
+面板可以分别设置推理请求（`WB_ROUTING_INFERENCE_MODE`）和账号请求（`WB_ROUTING_ACCOUNT_MODE`）的出口。两者的默认值都是 `inherit`。以下规则作用于面板发出的请求，网关访问腾讯时另读自己的配置。
 
-| 策略 | 含义 |
+| 模式 | 行为 |
 |---|---|
-| `inherit` | 沿用既有优先级（默认） |
-| `direct` | 该类流量强制直连；绕过代理池与全局代理 |
-| `proxy` | 该类流量强制走代理；没有可用代理时明确报错，不静默直连 |
+| `inherit` | 沿用账号绑定、代理池、全局代理和直连的原有顺序。同址分组的推理也会参考下文的生成请求开关。 |
+| `direct` | 明确要求这一类请求直连。会覆盖账号代理设置，使用本机网络出口。 |
+| `proxy` | 必须有可用代理。绑定为强制直连的账号会报错。 |
 
-配置方式（`PUT /api/settings/proxy-pool` 可一并保存到 `settings.proxy_routing`，或
-`.env` 的 `WB_ROUTING_*` 作为默认值；显式保存的面板值优先）：
+需要通过接口修改时，管理员登录后可向 `PUT /api/settings/proxy-pool` 提交顶层字段，例如 `{"inference_mode":"inherit","account_mode":"proxy"}`。显式保存的值优先于环境变量。请求发往本机网关时，面板日志里的内部连接只说明面板到网关这一段。
 
-- API 推理：`WB_ROUTING_INFERENCE_MODE=direct|proxy|inherit`（作用于本端分组账号池
-  的账号出口，以及默认/异址上游这一跳；远端上游选择哪个账号仍由上游负责）。
-- 账号类（登录、刷新令牌、签到、积分查询、任务、探测）：
-  `WB_ROUTING_ACCOUNT_MODE=direct|proxy|inherit`。
+### 线路健康和并发
 
-`proxy` 模式下账号显式绑定 `__direct__` 会明确报错（防止类别要求走代理时静默直连）。
+- 连续传输故障达到 `WB_ROUTING_FAILURE_THRESHOLD`（默认 3）后，线路进入冷却期。用 `WB_ROUTING_FAILURE_COOLDOWN_SECONDS` 调整时长，默认 60 秒。仅凭 HTTP 业务拒绝不会尝试另一条线路。
+- `WB_ROUTING_ACCOUNT_FAILOVER` 和 `WB_ROUTING_INFERENCE_FAILOVER` 默认均为 `fail_closed`。线路不可用时返回错误。只有明确设置为 `pool` 或 `direct`，才允许在线路冷却或确认请求尚未发出的建连故障时，改用另一条健康线路或直连。直连会暴露本机出口地址。需要固定出口时请保留默认值。
+- `WB_ROUTING_STICKY_MODE` 默认为 `window`，在已有时间窗内复用线路。`hash` 按账号标识稳定分配，`off` 每次重新选择。
+- `WB_ROUTING_EXIT_CONCURRENCY`、`WB_ROUTING_EXIT_RATE_PER_MIN` 和 `WB_ROUTING_ACCOUNT_CONCURRENCY` 分别控制每条线路的并发量、每分钟请求数及每个账号的并发量。默认值 0 表示不设上限。
+- 线路健康、并发和频率限制按面板进程计数。多进程部署时请按进程数分配上限。`WB_ROUTING_MAX_ACCOUNTS_PER_EXIT` 默认值 3 只影响容量提示，不会停用账号。多条线路可能共享同一公网地址，提示无法判断实际 IP 数量。
 
-**代理池健康与故障切换**：运行时按线路记录最近失败次数与延迟（真实业务请求；手动「测试」成功可恢复，失败不冷却）；连续失败达
-`WB_ROUTING_FAILURE_THRESHOLD`（默认 3）后进入 `WB_ROUTING_FAILURE_COOLDOWN_SECONDS`
-（默认 60 秒）冷却，冷却期间池选择跳过它。故障切换策略显式可配：
+### 查看请求走了哪条线路
 
-- `account_failover`：`fail_closed`（默认；代理失败时报错，**不静默直连**泄漏真实出口）
-  / `pool`（换池内其它健康线路） / `direct`（显式允许直连）。`inference_failover` 同理。
-- 所有候选都在冷却且策略为 `fail_closed` 时请求明确失败，不会悄悄落到全局代理或直连。
+在请求日志中打开耗时详情。**响应体首字节**（`first_byte_ms`）从面板接收请求开始计时，直到收到第一段非空响应正文，包含排队、建连和等待上游响应的时间。它与第一条有效数据帧、首个输出 Token 的耗时分别记录。空响应、无法采集的请求和旧记录留空。
 
-**粘性**：默认沿用既有时间窗（`WB_ROUTING_STICKY_MODE=window`）；设 `hash` 按账号
-uid 做加权 rendezvous 哈希稳定映射到线路（100 个号场景推荐：同一账号尽量固定同一
-出口；增删一条线路时只移动受影响的账号，其余保持原出口）；`off` 每次按池策略重挑。
-
-**限流与错峰**：`WB_ROUTING_EXIT_CONCURRENCY`（每出口并发）、
-`WB_ROUTING_EXIT_RATE_PER_MIN`（每出口每分钟请求数）、`WB_ROUTING_ACCOUNT_CONCURRENCY`
-（每账号并发）均为 0=不限制。批量签到/任务用 `schedule.account_delay_min/max_seconds`
-（或 `WB_CHECKIN_DELAY_MIN/MAX_SECONDS`）随机错峰；100 个号建议设 30–120 秒级间隔。
-
-**多进程 / 多 worker 说明**：健康冷却、连接池、限流器（`ExitLimiter`）和
-`least_connections` 近似计数都在**单个管理端进程内存**中，不跨多 worker 共享。
-单实例部署（docker compose / systemd 默认单进程 uvicorn）行为完整；若你自行以
-`--workers N` 启动多个 uvicorn worker，每个 worker 各自最多允许配置的并发/速率，
-总并发约乘以 worker 数，冷却状态也不会互相可见。多 worker 部署请把并发/速率阈值
-按 worker 数调小，或改用单 worker；面板的粘性记录（`proxy_sticky`）存在 SQLite
-设置表，跨 worker 可见但读改写不是原子锁，极端并发下可能互相覆盖（结果仍会落到
-某条可用出口，不会损坏配置）。
-
-**单出口风险与容量提示**：`WB_ROUTING_MAX_ACCOUNTS_PER_EXIT`（默认 3）是建议阈值。
-当账号数超过「已启用出口数 × 阈值」，或选择 `direct` 且账号数超过阈值时，启动日志、
-代理列表接口（`/api/proxy-routes` 的 `capacity`）与账号列表接口（`egress_capacity`）会
-给出警告（代理列表与账号列表接口返回，启动日志同步告警）——软件不能凭空增加出口 IP，
-扩容方式是新增代理池节点/线路（或为每账号绑定独立会话）。
-估算：所需出口数 ≈ 账号数 ÷ 每出口阈值
-（100 号、每出口 3 个 ≈ 34 个出口；每出口 10 个则 ≈ 10 个出口）。
-
-**TTFT/TTFB 观测**：请求日志新增 `first_byte_ms`（建连/TTFB，首字节/响应头到达）与
-`egress_route`（本端实际出口标签：线路名 / `direct` / `global` / `internal`）。对比
-`first_byte_ms` 与 `first_frame_ms` 可区分 SOCKS5 握手慢还是模型出字慢；按路由对比
-`first_frame_ms` / `first_token_ms` 即可评估直连与各代理线路的 TTFT。日志不记录代理
-地址和凭据。连接池 keepalive 可用 `WB_HTTP_KEEPALIVE_SECONDS`、`WB_HTTP_MAX_KEEPALIVE`、
-`WB_HTTP_MAX_CONNECTIONS` 调整（默认 keepalive_expiry=5s / max_keepalive=20 / max_connections=100；慢 SOCKS5 可调到 30s 减少反复握手）。
+**面板出口**（`egress_route`）显示面板能确认的这一段。管理员可查看线路短名，其他用户只看到线路类别。内部连接不代表远端网关直连腾讯。仅凭首字节耗时无法判断延迟出在代理还是模型。
 
 ## 上游兼容条件
 
@@ -196,7 +160,7 @@ uid 做加权 rendezvous 哈希稳定映射到线路（100 个号场景推荐：
 
 上游**整个进程**的出口代理是另一回事，且开箱可用：给上游容器设 `HTTP_PROXY` /
 `HTTPS_PROXY`（以及 `NO_PROXY`）即可，大小写都认 —— 走的是 Go 标准库的代理解析，
-作用于上游的全部出站请求（含聊天）。它给不了「每个账号一条线路」，只适合
+没有指定账号线路或强制直连时，使用默认网络设置的请求会参考这些变量。它给不了「每个账号一条线路」，只适合
 「整台机器的出网都要过代理」这种部署（issue #136）。
 
 **活动任务限制**。随包 Python 活动脚本仍使用进程的网络设置。管理端虽然传入
@@ -223,66 +187,25 @@ uid 做加权 rendezvous 哈希稳定映射到线路（100 个号场景推荐：
 `WB_UPSTREAM_CONFIG` 与上游实际读取的文件是否一致，再看上游日志里加载的线路名。
 多个上游实例分别检查。详见[部署与手动恢复](../deploy/README.md#代理线路与配置挂载)。
 
-## v2.13.2 配套上游
+## 生成请求沿用账号代理
 
-本次在 v2.13.1 的源码包上应用补丁 0086，统一处理字符串和带权重的线路配置。
-以下标识可供自管上游的维护者核对。
+在「设置 → 代理」里切换「生成请求沿用账号代理」会立即保存。默认开启，配套网关的 `upstream.inference_direct` 为 `false`，聊天、生图和视频生成沿用账号线路策略。关闭后，这些生成请求直连。账号任务和视频任务查询仍执行各自的网络设置。使用旧网关时，请先升级并核对运行值。
 
-| 项目 | SHA-256 |
+- 面板区分配置文件、默认网关当前运行值和同址独立分组三者。保存成功后仍需等网关加载配置。若长期不一致，请核对挂载方式和网关进程的 `WB2A_INFERENCE_DIRECT` 覆盖值。
+- 同址独立分组在 `WB_ROUTING_INFERENCE_MODE=inherit` 时参考本机配置文件，显式指定的 `direct` 或 `proxy` 优先。独立远端网关须单独配置。
+- 读取和修改使用 `GET /api/settings/chat-proxy` 和 `PUT /api/settings/chat-proxy`。写入需要管理员会话，请求体示例为 `{"chat_uses_socks":true}`。状态未知时请先核对网关，避免把配置值当作已生效的运行值。
+
+## 账号路由编排
+
+在账号页切换到「新版 · 路由编排」，可以调整当前分组和版本内的优先级、权重和启停状态。修改后请保存，若只保存了部分账号，请按提示复核剩余项目。原有账号的优先级默认为 0。
+
+| 选项 | 用法 |
 |---|---|
-| 基线源码包 | `8c2d89b7cf939752573a09549b3427e024b16c2ec66939174e25cc500711273a` |
-| 本次源码包 | `bb22ba73645da4ce8fdd0cf757c9dac05de46e267e7911d26538a0ff55b426af` |
-| 包内 `.upstream-id` | `80170c97785fd336093ce7224fc686a1670dc5d4d78788ceece04adbc4604e98` |
+| 优先级 | 取 -1000 到 1000 的整数，值越大越优先，写入 0 可清除单独设置。停用、冷却、并发和保底等限制仍生效。 |
+| 同层策略 | `weighted_round_robin` 默认按权重分配，`round_robin` 轮流选择，`priority_fill` 优先使用同层中权重较高的可用账号。 |
+| 降级 | `tier_fallback` 默认允许在高层无可用账号时使用下一层。`fail_closed` 仅允许最高配置层接单，无可用账号时返回错误。 |
+| 会话亲和 | `affinity` 默认为开启。`affinity_ttl_seconds` 在 0 到 86400 秒之间，默认 1800 秒。 |
 
-## 聊天（生成）请求是否也走账号绑定 SOCKS5
+账号优先级保存在账号文件的 `priority` 中。设置网关策略需要管理员会话，策略适用于同址独立分组，并在可写入默认网关配置时同步到 `account_routing`。如果响应中的 `mirrored` 为 `false`，请检查 `WB_UPSTREAM_CONFIG`。默认网关需加载配置后才生效，独立远端网关不会同步。
 
-「设置 → 代理」的「聊天请求也走 SOCKS5」开关控制上游 `config.json` 的
-`upstream.inference_direct`：
-
-- **开**（`inference_direct=false`，缺省）：聊天 / 生图 / 视频生成请求与账号任务一样，
-  使用该账号绑定（或池策略挑出）的 SOCKS5 线路。
-- **关**（`inference_direct=true`）：生成请求直连（降低首字延迟）；账号任务
-  （登录、刷新、签到、积分、任务脚本等）始终走绑定 SOCKS5。
-
-面板接口：`GET/PUT /api/settings/chat-proxy`（`PUT` body `{chat_uses_socks: bool}`，
-仅会话管理员）。读取时优先使用上游 `/status` 返回的运行期值（已合并上游容器内
-`WB2A_INFERENCE_DIRECT` 环境覆盖），上游不可达时回落到 `config.json` 并标明来源；
-保存后沿用代理线路的挂载检测与热重载/重启调度。保存后等待热重载窗口内（约 20 秒）
-若运行期仍是旧值，接口继续返回 `pending_reload=true` 与 `config_inference_direct`
-目标值，前端据此保持已保存的目标显示并轮询；运行期追上或窗口结束后才可能提示
-环境变量覆盖。`WB2A_INFERENCE_DIRECT` 的优先级高于 `config.json`。
-
-上游说明：`inference_direct` 与流量分类由上游补丁 0122 提供；未打补丁的上游忽略该键，
-开关在管理端可保存，但实际生效仍取决于配套上游。
-
-## 账号路由优先级与网关策略（API）
-
-账号文件顶层可写整数 `priority`（-1000~1000，缺省 0；写 0 会清除该键）。上游选号
-会在冷却/禁用/在途/成本过滤后先只在最高可用 priority 层内选择，该层全部不可用时
-才降级下一层（需上游补丁 0121；旧版上游读取时忽略该键，行为与升级前一致）。
-
-- `GET  /api/accounts`：每个账号增加 `priority`（非法值按 0 回显）。
-- `PUT  /api/accounts/{filename}/priority`（仅管理员）：body `{priority}`，校验整数范围并原子写账号文件；
-  未变化时不重写，不改其它字段；`priority=0` 清除。
-- `PUT  /api/accounts/priorities`（仅管理员）：body `{items: [{file, priority}], upstream_id?}`，
-  逐账号写入、单条失败不影响其它条，返回 `{ok, saved, results, reload_triggered}`。
-- `GET/PUT /api/accounts/routing`：网关策略（`strategy`=`weighted_round_robin`（默认）|`round_robin`|`priority_fill`，
-  `affinity`/`affinity_ttl_seconds`，`failover`=`tier_fallback`（默认）|`fail_closed`）。
-  保存到面板设置并在存在 `WB_UPSTREAM_CONFIG` 时镜像到其 `account_routing` 段
-  （上游约 5 秒热重载；旧版上游忽略未知段）。PUT 仅会话管理员。
-
-导入/重登时若账号条目明确给出 `priority` 会保留（0 清除）；未提供则沿用旧文件值。
-
-## 账号路由编排（账号优先级层）
-
-账号页右上角「原版 / 新版」可切到 CPA 风格的账号路由编排（默认原版，不影响旧用户）。
-每个账号文件顶层可写整数 `priority`（-1000~1000，缺省 0，0 写回时清除该键）；
-上游选号先过滤冷却/禁用/在途/保底/成本层，再只在最高可用 priority 层内按原有
-三因子权重与手写 `weight` 选号，上层全不可用时才降级下一层；会话粘性绑定号低于
-当前可用最高层时自动解绑转移。旧账号文件没有该字段时行为与升级前一致。
-
-网关策略 `GET/PUT /api/accounts/routing` 保存到面板设置并在存在 `WB_UPSTREAM_CONFIG`
-时镜像到其 `account_routing` 段（上游约 5 秒热重载；旧版上游忽略未知段）：
-`strategy`=`weighted_round_robin`（默认）|`round_robin`|`priority_fill`，
-`affinity`/`affinity_ttl_seconds`，`failover`=`tier_fallback`（默认）|`fail_closed`
-（仅最高配置层可接单，该层无可用账号直接报错，不降级）。
+接口包括 `GET/PUT /api/accounts/routing`、`PUT /api/accounts/{filename}/priority` 和 `PUT /api/accounts/priorities`。单条写入时可用查询参数 `upstream_id` 指定分组。批量写入时在请求体传入 `items` 和可选的 `upstream_id`，按返回的 `results` 核对每条结果。保存时可附带 `expected_uid`、`expected_realm`、`expected_enterprise_id`，避免在账号被替换后误写。

@@ -95,6 +95,9 @@ services:
       WB_ROUTING_EXIT_RATE_PER_MIN: ${WB_ROUTING_EXIT_RATE_PER_MIN:-0}
       WB_ROUTING_ACCOUNT_CONCURRENCY: ${WB_ROUTING_ACCOUNT_CONCURRENCY:-0}
       WB_ROUTING_MAX_ACCOUNTS_PER_EXIT: ${WB_ROUTING_MAX_ACCOUNTS_PER_EXIT:-3}
+      # 空映射默认关闭备用模型。面板保存的规则优先，部署端可设 0 强制关闭。
+      WB_RATE_FALLBACK_ENABLED: "${WB_RATE_FALLBACK_ENABLED:-1}"
+      WB_RATE_FALLBACK_MAP: "${WB_RATE_FALLBACK_MAP:-}"
       WB_HTTP_MAX_CONNECTIONS: ${WB_HTTP_MAX_CONNECTIONS:-100}
       WB_HTTP_MAX_KEEPALIVE: ${WB_HTTP_MAX_KEEPALIVE:-20}
       WB_HTTP_KEEPALIVE_SECONDS: ${WB_HTTP_KEEPALIVE_SECONDS:-5}
@@ -156,6 +159,8 @@ services:
         condition: service_healthy
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      # 留空由网关读取面板写入的配置文件，显式 true/false 会覆盖该文件。
+      WB2A_INFERENCE_DIRECT: "${WB2A_INFERENCE_DIRECT:-}"
     # 上游的配置里 auth_dir / state_file 是相对路径（"./auths"、"./data"），
     # 相对的是**工作目录**；把它指到数据目录，配置、账号、状态就都落在同一处，
     # 也与管理端的 WB_AUTH_DIR / WB_UPSTREAM_CONFIG 完全一致。
