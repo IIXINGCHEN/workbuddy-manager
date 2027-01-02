@@ -1262,7 +1262,8 @@ async def messages(request: Request):
         except Exception as exc:  # noqa: BLE001
             diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
+            gateway._record(key, ip, model, ratefallback.attempted_model(payload, mapped),
+                            502, 0, 0, latency, ua, diagnostic, False,
                             account_expected=backfill and gateway._account_expected_after_error(exc), protocol='anthropic')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
@@ -1285,7 +1286,8 @@ async def messages(request: Request):
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
+        gateway._record(key, ip, model, ratefallback.attempted_model(payload, mapped),
+                        502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=backfill and gateway._account_expected_after_error(exc), protocol='anthropic')
         return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 

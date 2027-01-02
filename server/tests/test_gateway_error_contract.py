@@ -465,6 +465,36 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                             self.assertEqual((row['model'], row['mapped_model']), (original, seen[-1]))
                             self.assertEqual(row['status'], res.status_code)
 
+    def test_failed_alternate_delivery_keeps_actual_model_without_replay(self) -> None:
+        import httpx
+        from server import config, db
+        from server.services import ratefallback
+
+        original, alternate = 'cn:glm-5.3-flash', 'cn:glm-5.3'
+        db.set_setting(ratefallback.SETTING_KEY, {original: alternate})
+        self.addCleanup(db.execute, 'DELETE FROM settings WHERE key=?', (ratefallback.SETTING_KEY,))
+        seen = []
+
+        async def send(req):
+            seen.append(json.loads(req.content)['model'])
+            if len(seen) == 1:
+                return httpx.Response(429, json={'error': {'code': 6004}})
+            raise httpx.ReadError('mock interrupted after send', request=req)
+
+        with mock.patch.object(config, 'http_client',
+                               lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(send))):
+            for path in ('/v1/chat/completions', '/v1/responses', '/v1/messages'):
+                for stream in (True, False):
+                    with self.subTest(path=path, stream=stream):
+                        seen.clear()
+                        body = (self._body(stream=stream) if path != '/v1/responses'
+                                else {'model': original, 'input': 'hi', 'stream': stream})
+                        resp = self.c.post(path, json=body, headers={'Authorization': 'Bearer ' + self.key})
+                        self.assertEqual(resp.status_code, 502)
+                        self.assertEqual(seen, [original, alternate])
+                        row = db.query_one('SELECT model, mapped_model, status FROM request_logs ORDER BY id DESC LIMIT 1')
+                        self.assertEqual(tuple(row), (original, alternate, 502))
+
     def test_model_busy_envelopes_preserve_reason_and_wait_across_protocols(self) -> None:
         from server import db
         from server.tests.test_model_busy import busy, legacy

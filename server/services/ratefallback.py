@@ -178,6 +178,12 @@ def should_fallback(failure: Any) -> bool:
     return model_cooling(failure.status, failure.body)
 
 
+def attempted_model(body: dict, mapped: str | None) -> str:
+    """备用请求发出后若连接中断，不会返回新的 mapped。按最终请求体记录尝试的模型。"""
+    actual = body.get('model')
+    return actual if isinstance(actual, str) and actual else mapped or ''
+
+
 async def post_with_fallback(
     upstream: dict,
     url: str,

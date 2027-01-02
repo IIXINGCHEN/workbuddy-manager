@@ -2046,7 +2046,8 @@ async def _chat(request: Request, upstream_path: str):
         except Exception as exc:  # noqa: BLE001
             diagnostic = _upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
+            _record(key, ip, requested_model or '', ratefallback.attempted_model(body, mapped),
+                    502, 0, 0, latency, ua, diagnostic, False,
                     account_expected=backfill and _account_expected_after_error(exc))
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
@@ -2068,7 +2069,8 @@ async def _chat(request: Request, upstream_path: str):
     except Exception as exc:  # noqa: BLE001
         diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, effort=effort,
+        _record(key, ip, requested_model or '', ratefallback.attempted_model(body, mapped),
+                502, 0, 0, latency, ua, diagnostic, True, effort=effort,
                 account_expected=backfill and _account_expected_after_error(exc))
         return _unavailable_response()
 
