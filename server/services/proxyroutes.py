@@ -171,10 +171,14 @@ def mask_url(url: str) -> str:
         port = parts.port
     except ValueError:
         return MASK
-    if not parts.password:
-        return url
+    if parts.scheme not in SCHEMES or not parts.hostname:
+        return MASK
     user = _restore_placeholder(quote(unquote(parts.username or ''), safe=''))
-    netloc = f'{user}:{MASK}@{_host(parts.hostname or "")}'
+    netloc = _host(parts.hostname)
+    if parts.password:
+        netloc = f'{user}:{MASK}@{netloc}'
+    elif user:
+        netloc = f'{user}@{netloc}'
     if port:
         netloc = f'{netloc}:{port}'
     return urlunsplit((parts.scheme, netloc, '', '', ''))
@@ -356,7 +360,10 @@ def _validate_priority(priority: object) -> int:
         text = priority.strip()
         if not re.fullmatch(r'[+-]?\d+', text):
             raise RouteError('优先级必须是 -1000~1000 的整数')
-        priority = int(text)
+        try:
+            priority = int(text)
+        except ValueError as exc:
+            raise RouteError('优先级必须是 -1000~1000 的整数') from exc
     elif not isinstance(priority, int):
         raise RouteError('优先级必须是 -1000~1000 的整数')
     if not -1000 <= priority <= 1000:
@@ -748,13 +755,7 @@ def pool_settings() -> dict:
         name = str(row.get('proxy') or '').strip()
         if name and name != config.DIRECT_ROUTE:
             bound_counts[name] = bound_counts.get(name, 0) + 1
-    capacity = egress.capacity_report(
-        accounts,
-        len(enabled_routes),
-        bound_counts,
-        inference_mode=routing.get('inference_mode'),
-        account_mode=routing.get('account_mode'),
-    )
+    capacity = egress.capacity_report(accounts, len(enabled_routes), bound_counts)
     egress.warn_capacity(capacity)
     return {**pool, 'strategies': list(config.STRATEGIES),
             'routes_total': len(config.proxy_routes()),
@@ -772,11 +773,16 @@ def save_pool_settings(body: dict) -> dict:
     from .. import db
 
     current = config.proxy_pool_config()
+    if 'enabled' in body and not isinstance(body['enabled'], bool):
+        raise RouteError('代理池启用状态必须是布尔值')
     strategy = str(body.get('strategy', current['strategy']) or current['strategy'])
     if strategy not in config.STRATEGIES:
         raise RouteError('未知的池策略')
+    raw_interval = body.get('interval_seconds', current['interval_seconds'])
+    if isinstance(raw_interval, (bool, float)):
+        raise RouteError('间隔必须是整数秒')
     try:
-        interval = int(body.get('interval_seconds', current['interval_seconds']))
+        interval = int(raw_interval)
     except (TypeError, ValueError, OverflowError) as exc:
         raise RouteError('间隔必须是整数秒') from exc
     if interval < 0 or interval > 86400:
@@ -812,7 +818,7 @@ def save_pool_settings(body: dict) -> dict:
                                ('failure_threshold', 1, 100),
                                ('failure_cooldown_seconds', 0, 86_400)):
             if key in explicit:
-                if isinstance(explicit[key], bool):
+                if isinstance(explicit[key], (bool, float)):
                     raise RouteError(f'{key} 必须是整数')
                 try:
                     value = int(explicit[key])
@@ -823,12 +829,21 @@ def save_pool_settings(body: dict) -> dict:
                 explicit[key] = value
         routing_update = {**stored_routing, **explicit}
     # 校验全部通过后才落库：非法 routing 不应让 proxy_pool 已被改掉。
-    db.set_setting('proxy_pool', {'enabled': bool(body.get('enabled', current['enabled'])),
-                                  'strategy': strategy,
-                                  'interval_seconds': interval})
+    changes = {'proxy_pool': {'enabled': body.get('enabled', current['enabled']),
+                              'strategy': strategy, 'interval_seconds': interval}}
     if routing_update is not None:
-        db.set_setting('proxy_routing', routing_update)
+        changes['proxy_routing'] = routing_update
+    save_proxy_settings(changes)
     return pool_settings()
+
+
+def save_proxy_settings(changes: dict) -> None:
+    """代理开关、地址和路由策略必须同时落库，不能在一半写入后改变出口。"""
+    from .. import db
+    db.executemany(
+        'INSERT INTO settings(key, value) VALUES(?, ?) '
+        'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        [(key, json.dumps(value, ensure_ascii=False)) for key, value in changes.items()])
 
 
 def _probe_source(name: str, url: str) -> str:

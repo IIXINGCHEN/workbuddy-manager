@@ -335,15 +335,18 @@ def save_proxy_settings(request: Request, body: dict = Body(...),
     传空串表示清除（回落到环境变量）。
     """
     changed: list[str] = []
+    settings = {}
     if 'global_proxy_enabled' in body:
-        db.set_setting('global_proxy_enabled', bool(body.get('global_proxy_enabled')))
-        changed.append(f"global_proxy_enabled={bool(body.get('global_proxy_enabled'))}")
+        if not isinstance(body['global_proxy_enabled'], bool):
+            raise HTTPException(status_code=400, detail='全局代理启用状态必须是布尔值')
+        settings['global_proxy_enabled'] = body['global_proxy_enabled']
+        changed.append(f"global_proxy_enabled={body['global_proxy_enabled']}")
     for field, key in (('http_proxy', 'http_proxy'), ('update_proxy', 'update_proxy')):
         if field not in body:
             continue
         raw = str(body.get(field) or '').strip()
         if not raw:
-            db.set_setting(key, '')
+            settings[key] = ''
             changed.append(f'{field}=清除')
             continue
         stored = str(db.get_setting(key, '') or '')
@@ -357,9 +360,10 @@ def save_proxy_settings(request: Request, body: dict = Body(...),
             value = routesvc.normalize_url(raw)
         except routesvc.RouteError as exc:
             raise HTTPException(status_code=400, detail=f'{field} 无效：{exc}') from exc
-        db.set_setting(key, value)
+        settings[key] = value
         changed.append(f'{field}={_masked(value)}')
     if changed:
+        routesvc.save_proxy_settings(settings)
         security.audit(user, 'update_proxy_settings', '',
                        f'{"；".join(changed)}；来源 {client_ip(request)}')
     return get_proxy_settings(user)

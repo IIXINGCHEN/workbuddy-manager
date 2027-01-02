@@ -35,6 +35,8 @@ FAILOVER_MODES = ('fail_closed', 'pool', 'direct')
 STICKY_MODES = ('window', 'hash', 'off')
 DIRECT_LABEL = 'direct'
 GLOBAL_LABEL = 'global'
+_RESERVED_LABELS = (DIRECT_LABEL, GLOBAL_LABEL, 'internal', 'pool')
+
 
 def _route_label(route: str) -> str:
     """把线路表里的原始名字转成对外/内部标签。
@@ -45,7 +47,7 @@ def _route_label(route: str) -> str:
     r = str(route or '')
     if r == config.DIRECT_ROUTE:
         return DIRECT_LABEL
-    if r in (DIRECT_LABEL, GLOBAL_LABEL):
+    if r in _RESERVED_LABELS:
         return f'route:{r}'
     return r
 
@@ -96,27 +98,11 @@ class RouteDecision:
 
 
 def _routing_cfg() -> dict:
-    getter = getattr(config, 'proxy_routing_config', None)
-    if callable(getter):
-        try:
-            cfg = getter()
-            if isinstance(cfg, dict):
-                return cfg
-        except Exception:  # noqa: BLE001 —— 读配置失败不得打断出站
-            pass
-    return {
-        'inference_mode': 'inherit',
-        'account_mode': 'inherit',
-        'sticky_mode': 'window',
-        'inference_failover': 'fail_closed',
-        'account_failover': 'fail_closed',
-        'exit_concurrency': 0,
-        'exit_rate_per_min': 0,
-        'account_concurrency': 0,
-        'max_accounts_per_exit': 3,
-        'failure_threshold': 3,
-        'failure_cooldown_seconds': 60,
-    }
+    try:
+        return config.proxy_routing_config()
+    except Exception as exc:
+        # 此处不能猜测设置为 inherit，数据库故障可能导致强制代理被静默绕过。
+        raise EgressError('无法读取出口路由策略，已停止出站') from exc
 
 
 def configured_traffic_mode(klass: str) -> str:
@@ -179,7 +165,7 @@ def _is_health_tracked(route: str) -> bool:
 def _raw_route_name(route: str) -> str:
     """对外标签 → 线路表里的原始名字（用于健康/冷却/排除集合匹配）。"""
     label = str(route or '')
-    if label in ('route:direct', 'route:global'):
+    if label.startswith('route:') and label[6:] in _RESERVED_LABELS:
         return label.split(':', 1)[1]
     return label
 
@@ -192,6 +178,25 @@ def _health_key(route: str) -> str:
 # ── 线路健康 / 失败冷却 ────────────────────────────────────────────────
 _HEALTH_LOCK = threading.Lock()
 _HEALTH: dict[str, dict] = {}
+_HEALTH_TARGETS: dict[str, int] = {}
+_HEALTH_STAMP: tuple | None = None
+
+
+def _sync_health_targets() -> None:
+    """换址或改凭据后，同名新线路不能沿用旧地址的冷却。权重调整保留健康记录。"""
+    global _HEALTH_STAMP, _HEALTH_TARGETS
+    stamp = config._inference_config_stamp()
+    if stamp == _HEALTH_STAMP:
+        return
+    with _HEALTH_LOCK:
+        if stamp == _HEALTH_STAMP:
+            return
+        # 仅在内存中比较同一进程内的地址标识，不把地址或标识放进健康快照。
+        targets = {_route_label(name): hash(url) for name, url in config.proxy_routes().items()}
+        for name in list(_HEALTH):
+            if _HEALTH_TARGETS.get(name) != targets.get(name):
+                del _HEALTH[name]
+        _HEALTH_TARGETS, _HEALTH_STAMP = targets, stamp
 
 
 def _health_cfg() -> tuple[int, int]:
@@ -210,6 +215,7 @@ def _health_cfg() -> tuple[int, int]:
 def is_cooling(route: str, now: float | None = None) -> bool:
     if not _is_health_tracked(route):
         return False
+    _sync_health_targets()
     key = _health_key(route)
     ts = time.time() if now is None else now
     with _HEALTH_LOCK:
@@ -218,6 +224,7 @@ def is_cooling(route: str, now: float | None = None) -> bool:
 
 
 def cooling_routes(now: float | None = None) -> set[str]:
+    _sync_health_targets()
     ts = time.time() if now is None else now
     with _HEALTH_LOCK:
         return {name for name, rec in _HEALTH.items()
@@ -229,16 +236,18 @@ def _safe_error(error: object) -> str:
     text = str(error or '')
     if not text:
         return ''
-    # 任何形如 scheme://user:pass@host 的片段都替换成 scheme://***@host
-    import re as _re
-    text = _re.sub(r'(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@', r'\1***@', text)
-    return text[:120]
+    if '://' in text:
+        # 地址中的用户名、密码、查询参数和路径都有可能携带凭据。
+        return '***@***'
+    from ..logsafe import redact_log_text
+    return redact_log_text(text, 120)
 
 
 def note_failure(route: str, error: str = '') -> bool:
     """记一次传输层失败；返回是否由此进入冷却（用于精确日志）。"""
     if not _is_health_tracked(route):
         return False
+    _sync_health_targets()
     route = _health_key(route)
     threshold, cooldown = _health_cfg()
     ts = time.time()
@@ -272,6 +281,7 @@ def note_failure(route: str, error: str = '') -> bool:
 def note_success(route: str, latency_ms: int | None = None) -> None:
     if not _is_health_tracked(route):
         return
+    _sync_health_targets()
     route = _health_key(route)
     ts = time.time()
     with _HEALTH_LOCK:
@@ -292,6 +302,7 @@ def note_success(route: str, latency_ms: int | None = None) -> None:
 
 
 def health_snapshot() -> dict[str, dict]:
+    _sync_health_targets()
     ts = time.time()
     with _HEALTH_LOCK:
         return {
@@ -301,8 +312,11 @@ def health_snapshot() -> dict[str, dict]:
 
 
 def reset_health() -> None:
+    global _HEALTH_STAMP
     with _HEALTH_LOCK:
         _HEALTH.clear()
+        _HEALTH_TARGETS.clear()
+        _HEALTH_STAMP = None
 
 
 # ── 路由决定 ───────────────────────────────────────────────────────────
@@ -369,13 +383,23 @@ _TRANSPORT_ERROR_NAMES = frozenset({
 
 def _is_transport_error(exc: BaseException) -> bool:
     """只有链路异常计入冷却。HTTP 拒绝、代理策略拒绝和本端校验失败均不计入。"""
+    if isinstance(exc, PermissionError) or type(exc).__name__ == 'SSLCertVerificationError':
+        return False
+    if type(exc).__name__ in ('ConnectError', 'ConnectTimeout') and not _can_failover(exc):
+        return False
     return any(cls.__name__ in _TRANSPORT_ERROR_NAMES for cls in type(exc).__mro__)
 
 
 def _can_failover(exc: BaseException) -> bool:
     """仅对建连失败换线。读写异常时上游可能已经处理，代理拒绝也不得换线绕过。"""
-    if getattr(exc, 'response', None) is not None:
-        return False
+    cause = exc
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if (getattr(cause, 'response', None) is not None
+                or type(cause).__name__ in ('ProxyError', 'SSLCertVerificationError', 'PermissionError')):
+            return False
+        cause = cause.__cause__ or cause.__context__
     # 旧版自定义客户端用 ConnectionError 表示建连失败。它的子类中还有断流、
     # 写入失败等异常，不能用 isinstance 将这些异常当成未发送。
     return type(exc) in (ConnectionError, ConnectionRefusedError) or type(exc).__name__ in (
@@ -437,6 +461,10 @@ def hop_route_label(upstream: dict | None) -> str:
     配了代理池时返回 ``pool``，避免误记成 direct。
     """
     from urllib.parse import urlsplit
+    from .. import upstreamsvc
+    if upstreamsvc.uses_local_group_pool(upstream):
+        # 本端分组直接发出请求。创建客户端前尚无实际出口，不能记成上游内网跳。
+        return ''
     base = str((upstream or {}).get('base_url') or '').strip()
     host = ''
     try:
@@ -450,8 +478,8 @@ def hop_route_label(upstream: dict | None) -> str:
         return DIRECT_LABEL
     if config.global_http_proxy():
         return GLOBAL_LABEL
-    if mode == 'proxy' and config.proxy_pool_config().get('enabled'):
-        return 'pool'
+    if mode == 'proxy':
+        return 'pool' if config.proxy_pool_config().get('enabled') else ''
     return DIRECT_LABEL
 
 
@@ -484,6 +512,7 @@ class BoundClient:
         self._entered_client = None
         self._streams: set[ProxiedResponse] = set()
         self.before_request = None
+        self._scope = ''
 
     def __getattr__(self, name: str):
         return getattr(self._request_client, name)
@@ -505,11 +534,16 @@ class BoundClient:
         return self
 
     async def _close_streams(self) -> None:
+        cancelled = None
         for response in tuple(self._streams):
             try:
                 await response.aclose()
+            except asyncio.CancelledError as exc:
+                cancelled = exc
             except Exception:  # noqa: BLE001 —— 继续归还其它请求
                 pass
+        if cancelled is not None:
+            raise cancelled
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         try:
@@ -621,8 +655,47 @@ def open_client(auth: dict, klass: str, *, timeout, connect, lane: str = '') -> 
     decision = select_route(auth, kind)
     client = _base_http_client(decision, timeout=timeout, connect=connect, lane=lane)
     uid = str(auth.get('uid') or '') if isinstance(auth, dict) else ''
-    return BoundClient(client, decision, auth=auth if isinstance(auth, dict) else {},
-                       uid=uid, klass=kind, timeout=timeout, connect=connect, lane=lane)
+    bound = BoundClient(client, decision, auth=auth if isinstance(auth, dict) else {},
+                        uid=uid, klass=kind, timeout=timeout, connect=connect, lane=lane)
+    bound._scope = 'account'
+    return bound
+
+
+def _check_dispatch_route(bound: BoundClient, decision: RouteDecision) -> None:
+    """排队期间配置可能变更。只复核原线路，不重新选号或把失效绑定改成默认出口。"""
+    if not bound._scope:
+        return
+    hop = bound._scope == 'hop'
+    mode = (configured_traffic_mode if hop else traffic_mode)(bound.egress_kind)
+    source = decision.source
+    if ((mode == 'direct') != (source == 'class-direct')
+            or (mode == 'proxy' and source in ('direct', 'bound-direct'))):
+        raise EgressError('流量出口策略已变更，未发送请求')
+    if source.startswith('failover-') and failover_mode(bound.egress_kind) != decision.failover:
+        raise EgressError('出口故障切换策略已变更，未发送请求')
+    if source in ('direct', 'global'):
+        if (config.global_http_proxy() or '') != (decision.proxy or ''):
+            raise EgressError('全局出口配置已变更，未发送请求')
+        if not hop and config.proxy_pool_config()['enabled'] and config.pool_routes():
+            raise EgressError('代理池配置已变更，未发送请求')
+    if source in ('pool', 'failover-pool') and not config.proxy_pool_config()['enabled']:
+        raise EgressError('代理池已停用，未发送请求')
+    if source in ('bound', 'pool', 'failover-pool'):
+        name = _raw_route_name(decision.route)
+        entry = config._raw_routes().get(name)
+        if (not entry or not entry['enabled'] or name in config.RESERVED_PROXY_ROUTES
+                or config._render_for(bound._auth, entry['url']) != decision.proxy):
+            raise EgressError('代理线路已停用、移除或地址已变更，未发送请求')
+        if is_cooling(decision.route):
+            raise EgressError('代理线路已进入冷却，未发送请求')
+    if source.startswith('failover-') and bound._auth.get('proxy'):
+        # 备用出口不能绕过排队期间对原绑定的停用和删除。
+        name = str(bound._auth['proxy']).strip()
+        entry = config._raw_routes().get(name)
+        if (not entry or not entry['enabled'] or
+                (bound.decision.source == 'bound'
+                 and config._render_for(bound._auth, entry['url']) != bound.decision.proxy)):
+            raise EgressError('账号绑定的代理线路已变更，未发送请求')
 
 
 async def _close_client(client) -> None:
@@ -735,6 +808,7 @@ async def attempt_request(bound: BoundClient, method: str, *args,
                 check = bound.before_request()
                 if isawaitable(check):
                     await check
+            _check_dispatch_route(bound, decision)
             if retry:
                 # 不能在等待名额期间沿用已被撤销的直连或换线授权。
                 if failover_mode(bound.egress_kind) != decision.failover:
@@ -790,11 +864,19 @@ def upstream_hop_client(upstream: dict | None, *, timeout, connect, klass: str =
     包装（仅用于日志，不改变底层池复用键）。
     """
     decision = hop_decision(klass, upstream=upstream)
-    if decision is None:
-        return config.http_client(timeout, connect=connect)
-    client = config.http_client(timeout, connect=connect, proxy=decision.proxy or '')
     kind = 'inference' if klass == 'inference' else 'account'
-    return wrap_client(client, decision, klass=kind, timeout=timeout, connect=connect)
+    if decision is None:
+        cfg = _routing_cfg()
+        if not (cfg.get('exit_concurrency') or cfg.get('exit_rate_per_min')
+                or failover_mode(kind) != 'fail_closed') or hop_route_label(upstream) == 'internal':
+            return config.http_client(timeout, connect=connect)
+        proxy = config.global_http_proxy() or None
+        label = GLOBAL_LABEL if proxy else DIRECT_LABEL
+        decision = RouteDecision(proxy, label, label, kind, failover_mode(kind))
+    client = _base_http_client(decision, timeout=timeout, connect=connect)
+    bound = wrap_client(client, decision, klass=kind, timeout=timeout, connect=connect)
+    bound._scope = 'hop'
+    return bound
 
 
 def alternate_route(auth: dict, klass: str, failed_route: str) -> RouteDecision | None:
@@ -986,7 +1068,7 @@ def capacity_report(account_count: int, enabled_routes: int,
     for route, n in sorted(bound.items()):
         if n > per_exit:
             warnings.append(
-                f'线路 {route} 绑定了 {n} 个账号（阈值 {per_exit}）：同一出口 IP 上的'
+                f'线路 {config.safe_route_name(route)} 绑定了 {n} 个账号（阈值 {per_exit}）：同一出口 IP 上的'
                 f'账号会被上游按 IP 聚类，建议拆分到更多出口')
     return {
         'accounts': count,

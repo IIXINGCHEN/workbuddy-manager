@@ -616,8 +616,8 @@ def proxy_routing_config() -> dict:
     try:
         from . import db
         stored = db.get_setting('proxy_routing', {}) or {}
-    except Exception:            # noqa: BLE001 —— 读不到就全用默认（与升级前一致）
-        stored = {}
+    except Exception as exc:
+        raise ValueError('无法读取出口路由策略，已停止出站') from exc
     if not isinstance(stored, dict):
         stored = {}
     merged = dict(stored)
@@ -658,7 +658,7 @@ _ROUND_ROBIN = {'cursor': 0}
 _STICKY_LOCK = threading.RLock()
 
 
-def _raw_routes() -> dict[str, dict]:
+def _raw_routes(*, strict: bool = False) -> dict[str, dict]:
     """线路表的**原始**形态：名字 → {url, weight, enabled, priority}。
 
     值允许三种写法（老配置不用动）：
@@ -669,10 +669,14 @@ def _raw_routes() -> dict[str, dict]:
     旧线路没有该字段时按 0 处理，排序与旧版完全一致。
     """
     try:
-        table = json.loads(UPSTREAM_CONFIG.read_text(encoding='utf-8')).get('proxies') or {}
-    except (OSError, ValueError, AttributeError):
+        table = json.loads(UPSTREAM_CONFIG.read_text(encoding='utf-8')).get('proxies', {})
+    except (OSError, ValueError, AttributeError) as exc:
+        if strict:
+            raise ValueError('无法读取已启用的代理池配置，已停止出站') from exc
         return {}
     if not isinstance(table, dict):
+        if strict and table is not None:
+            raise ValueError('代理池配置格式无效，已停止出站')
         return {}
     out: dict[str, dict] = {}
     for name, value in table.items():
@@ -686,15 +690,20 @@ def _raw_routes() -> dict[str, dict]:
             if not isinstance(url, str) or not url.strip():
                 continue
             weight = value.get('weight', 100)
-            if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight <= 0:
+            if (isinstance(weight, bool) or not isinstance(weight, (int, float))
+                    or not 0 < weight < float('inf')):
                 weight = 100
             priority = value.get('priority', 0)
             if isinstance(priority, bool) or not isinstance(priority, int):
                 priority = 0
             priority = max(-1000, min(1000, priority))
+            if strict and not isinstance(value.get('enabled', True), bool):
+                raise ValueError('代理池线路启用状态无效，已停止出站')
             out[name] = {'url': url, 'weight': int(weight),
-                         'enabled': value.get('enabled', True) is not False,
+                         'enabled': value.get('enabled', True) is True,
                          'priority': priority}
+    if strict and len(out) != len(table) and not any(item['enabled'] for item in out.values()):
+        raise ValueError('代理池包含无效线路，已停止出站')
     return out
 
 
@@ -724,8 +733,8 @@ def proxy_pool_config() -> dict:
     try:
         from . import db
         stored = db.get_setting('proxy_pool', {}) or {}
-    except Exception:            # noqa: BLE001 —— 读不到就用默认（池默认关闭）
-        stored = {}
+    except Exception as exc:
+        raise ValueError('无法读取代理池配置，已停止出站') from exc
     if not isinstance(stored, dict):
         stored = {}
     strategy = str(stored.get('strategy') or DEFAULT_POOL['strategy'])
@@ -744,17 +753,29 @@ def proxy_pool_config() -> dict:
 
 def pool_routes() -> dict[str, str]:
     """池里**可供自动挑选**的线路（启用中）。"""
-    return {name: entry['url'] for name, entry in _raw_routes().items()
+    return {name: entry['url'] for name, entry in _raw_routes(strict=True).items()
             if entry['enabled'] and name not in RESERVED_PROXY_ROUTES}
 
 
+def safe_route_name(name: str) -> str:
+    """手工编辑的配置和账号文件可能误填整段代理地址，禁止带入日志或错误消息。"""
+    if (not name.isprintable() or len(name) > 64
+            or any(token in name for token in (':', '/', '@', '?', '#', '=', '%', '\\'))):
+        return '[invalid]'
+    return name
+
+
 def _validate_route(name: str, url: str) -> None:
+    if safe_route_name(name) != name:
+        raise ValueError('代理线路名称无效，请使用线路名')
     try:
         parsed = urlsplit(url)
         # socks5 / socks5h 由 httpx + socksio 支持（socks5h 把域名解析交给代理）。
         # socks4/socks4a 实测 httpx 直接报 Unknown scheme，不放进来。
         valid = (parsed.scheme in ('http', 'https', 'socks5', 'socks5h')
-                 and bool(parsed.hostname) and parsed.port != 0)
+                 and bool(parsed.hostname) and parsed.port != 0
+                 and SESSION_PLACEHOLDER not in parsed.hostname
+                 and not any(c.isspace() or ord(c) < 32 for c in parsed.hostname))
     except ValueError:
         valid = False
     if not valid:
@@ -943,7 +964,10 @@ def resolve_account_proxy_route(
     ``None``=未配置（沿用 http_client 的默认全局代理/直连）。
     """
     excluded = set(exclude or ())
-    bound = str(auth.get('proxy') or '').strip()
+    raw_bound = auth.get('proxy')
+    if raw_bound is not None and not isinstance(raw_bound, str):
+        raise ValueError('账号绑定的代理线路名必须是字符串')
+    bound = (raw_bound or '').strip()
     if bound:
         if bound == DIRECT_ROUTE:
             if require_proxy:
@@ -962,9 +986,9 @@ def resolve_account_proxy_route(
                  for name, url in proxy_routes().items()}
         entry = table.get(bound)
         if entry is None:
-            raise ValueError(f'账号绑定的代理线路 {bound!r} 不存在')
+            raise ValueError(f'账号绑定的代理线路 {safe_route_name(bound)!r} 不存在')
         if not entry['enabled']:
-            raise ValueError(f'账号绑定的代理线路 {bound!r} 已停用')
+            raise ValueError(f'账号绑定的代理线路 {safe_route_name(bound)!r} 已停用')
         _validate_route(bound, entry['url'])
         note_route_use(bound)
         return _render_for(auth, entry['url']), bound, 'bound'
@@ -1018,8 +1042,8 @@ def global_http_proxy() -> str:
         if db.get_setting('global_proxy_enabled', True) is False:
             return ''
         stored = str(db.get_setting('http_proxy', '') or '').strip()
-    except Exception:            # noqa: BLE001
-        stored = ''
+    except Exception as exc:
+        raise ValueError('无法读取全局代理配置，已停止出站') from exc
     return stored or HTTP_PROXY
 
 

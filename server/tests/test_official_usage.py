@@ -61,7 +61,7 @@ class UsageTest(unittest.IsolatedAsyncioTestCase):
         self.merge = self.enterContext(mock.patch.object(accounts, '_merge_checkin_status'))
         self.merge.side_effect = lambda group, rows: rows[0].update(in_pool=True)
         self.proxy = self.enterContext(mock.patch.object(
-            config, 'resolve_account_proxy_route', return_value=('http://proxy.invalid', 'usage', 'bound')))
+            config, 'global_http_proxy', return_value='http://proxy.invalid'))
         self.refresh = self.enterContext(mock.patch.object(tencent, 'refresh_token'))
         self.client = self.enterContext(mock.patch.object(config, 'http_client', side_effect=lambda *a, **kw:
                                        httpx.AsyncClient(transport=httpx.MockTransport(send),

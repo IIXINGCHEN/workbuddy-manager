@@ -319,6 +319,120 @@ class BoundClientFailoverTest(_EgressBase):
 
 
 class DispatchSafetyTest(_EgressBase):
+    def test_replacing_proxy_address_resets_only_that_route_cooldown(self):
+        self._routing(failure_threshold=1, account_failover='direct')
+        for name in ('px-a', 'px-b'):
+            egress.note_failure(name, 'ConnectError')
+        data = json.loads(self.cfg.read_text(encoding='utf-8'))
+        data['proxies']['px-a']['url'] = 'http://new:private@new.example:8080'
+        data['proxies']['px-b']['weight'] = 5
+        self.cfg.write_text(json.dumps(data), encoding='utf-8')
+        self.assertEqual(egress.cooling_routes(), {'px-b'})
+        self.assertEqual(egress.select_route({'proxy': 'px-a'}).source, 'bound')
+        self.assertNotIn('private', str(egress.health_snapshot()))
+
+    def test_queued_request_revalidates_route_before_borrowed_client_is_used(self):
+        self._routing(account_concurrency=1, exit_concurrency=1, account_failover='direct')
+        for replacement in ({}, {'px-a': {'url': 'http://p.example:80', 'enabled': False}},
+                            {'px-a': 'http://user:changed@p.example:8080'}):
+            async def run():
+                client = mock.Mock(post=mock.AsyncMock())
+                auth = {'uid': 'u', 'proxy': 'px-a'}
+                self.cfg.write_text(json.dumps({'proxies': {'px-a': 'http://p.example:80'}}))
+
+                async def send():
+                    async with egress.open_client(auth, 'account', timeout=1, connect=1) as bound:
+                        await bound.post('https://account.example')
+
+                with mock.patch.object(config, 'http_client', return_value=client) as factory:
+                    async with egress.limiter.guard(route='px-a'):
+                        task = asyncio.create_task(send())
+                        await asyncio.sleep(0)
+                        self.assertFalse(task.done())
+                        self.cfg.write_text(json.dumps({'proxies': replacement}))
+                    with self.assertRaises(egress.EgressError) as caught:
+                        await task
+                    self.assertNotIn('changed', str(caught.exception))
+                    client.post.assert_not_awaited()
+                    factory.assert_called_once()
+                async with egress.limiter.guard(route='px-a', account_id='u'):
+                    pass
+            with self.subTest(replacement=replacement):
+                asyncio.run(asyncio.wait_for(run(), 1))
+
+    def test_queued_direct_request_cannot_bypass_new_proxy_policy(self):
+        self._routing(account_concurrency=1, account_mode='direct')
+        client = mock.Mock(post=mock.AsyncMock())
+        with mock.patch.object(config, 'http_client', return_value=client):
+            bound = egress.open_client({'uid': 'u'}, 'account', timeout=1, connect=1)
+        self._routing(account_mode='proxy')
+        with self.assertRaises(egress.EgressError):
+            asyncio.run(bound.post('https://account.example'))
+        client.post.assert_not_awaited()
+
+    def test_malformed_pool_or_unavailable_settings_fail_closed(self):
+        self._pool()
+        for invalid in ('{', '{"proxies":[]}', '{"proxies":{"bad":0}}',
+                        '{"proxies":{"bad":{"url":"http://proxy.example:80","enabled":"false"}}}'):
+            self.cfg.write_text(invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                egress.select_route({'uid': 'u'})
+        for key in ('proxy_routing', 'proxy_pool', 'global_proxy_enabled', 'http_proxy'):
+            def unavailable(name, default=None):
+                if name == key:
+                    raise OSError('private database detail')
+                return default
+            with self.subTest(key=key), mock.patch.object(db, 'get_setting', unavailable), \
+                    mock.patch.object(config, 'http_client') as factory:
+                with self.assertRaises((ValueError, egress.EgressError)) as caught:
+                    egress.open_client({'uid': 'u'}, 'account', timeout=1, connect=1)
+                self.assertNotIn('private', str(caught.exception))
+                factory.assert_not_called()
+
+    def test_internal_pool_reserved_labels_and_missing_local_hop(self):
+        from server import upstreamsvc
+        for name in ('direct', 'global', 'internal', 'pool'):
+            self.cfg.write_text(json.dumps({'proxies': {name: 'http://p.example:80'}}))
+            label = egress.select_route({'proxy': name}).route
+            self.assertEqual(label, 'route:' + name)
+            self.assertEqual(egress._raw_route_name(label), name)
+        with mock.patch.object(upstreamsvc, 'uses_local_group_pool', return_value=True):
+            self.assertEqual(egress.hop_route_label({'base_url': 'http://localhost:7863'}), '')
+
+    def test_bad_binding_and_probe_failure_do_not_echo_credentials(self):
+        import httpx
+        from server.services import proxyroutes
+
+        value = 'socks5://user:private@proxy.example:1080'
+        with self.assertRaises(ValueError) as caught:
+            egress.select_route({'proxy': value})
+        report = egress.capacity_report(8, 1, {value: 8})
+        self.assertNotIn('private', str(caught.exception) + str(report))
+        with mock.patch.object(httpx, 'AsyncClient', side_effect=httpx.ProxyError(
+                'Proxy authentication denied. password=private token=private')):
+            result = asyncio.run(proxyroutes.probe_url(value))
+        self.assertEqual(result['error'], 'ProxyError')
+        self.assertNotIn('private', str(result))
+        self.assertNotIn('private', proxyroutes.mask_url('http://p.example:80/?token=private'))
+
+    def test_model_ambiguous_delivery_is_reported_without_replay_or_secrets(self):
+        import httpx
+        from server.services import tencent
+
+        self._routing(account_failover='direct', failure_threshold=100)
+        for kind in (httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.ProxyError):
+            client = mock.Mock(get=mock.AsyncMock(side_effect=kind('password=private')))
+            refused = mock.Mock()
+            with self.subTest(kind=kind), mock.patch.object(config, 'http_client', return_value=client), \
+                    mock.patch.object(tencent, '_hdr', return_value={}):
+                ok, output = asyncio.run(tencent.fetch_models(
+                    {'uid': 'u', 'realm': 'cn', 'access_token': 'dummy', 'proxy': 'px-a'},
+                    on_failure=refused))
+                self.assertFalse(ok)
+                self.assertNotIn('private', str(output))
+                self.assertEqual(client.get.await_count, 2)  # 两个独立主接口，各发一次
+                refused.assert_called_with(502, 'auth_gateway_unavailable', None)
+
     def test_only_pool_cooling_can_trigger_direct_fallback(self):
         self._pool()
         for mode in ('inherit', 'proxy'):
@@ -345,11 +459,14 @@ class DispatchSafetyTest(_EgressBase):
 
     def test_refusals_and_possible_deliveries_never_switch_exit(self):
         import httpx
+        import ssl
 
         self._routing(account_failover='direct', failure_threshold=100)
         req = httpx.Request('POST', 'https://account.example')
         refusal = httpx.Response(429, request=req)
-        for error in (httpx.HTTPStatusError('refused', request=req, response=refusal),
+        certificate_error = httpx.ConnectError('TLS negotiation failed')
+        certificate_error.__cause__ = ssl.SSLCertVerificationError('mismatch')
+        for error in (certificate_error, httpx.HTTPStatusError('refused', request=req, response=refusal),
                       httpx.ProxyError('407 Proxy Authentication Required'),
                       httpx.ProxyError('Connection not allowed by ruleset'),
                       httpx.ReadError('partial'), httpx.ReadTimeout('response'),
@@ -364,6 +481,24 @@ class DispatchSafetyTest(_EgressBase):
                     asyncio.run(bound.post(str(req.url)))
                 factory.assert_not_called()
                 client.post.assert_awaited_once()
+
+    def test_inherited_public_hop_obeys_global_exit_limit(self):
+        self._routing(exit_concurrency=1)
+        db.set_setting('http_proxy', 'http://p.example:80')
+        client = mock.Mock(post=mock.AsyncMock())
+
+        async def run():
+            with mock.patch.object(config, 'http_client', return_value=client):
+                bound = egress.upstream_hop_client({'base_url': 'https://public.example'},
+                                                   timeout=1, connect=1)
+                self.assertEqual(egress.route_of(bound), 'global')
+                async with egress.limiter.guard(route='global'):
+                    task = asyncio.create_task(bound.post('https://public.example'))
+                    await asyncio.sleep(0)
+                    client.post.assert_not_awaited()
+                await task
+                client.post.assert_awaited_once()
+        asyncio.run(asyncio.wait_for(run(), 1))
 
     def test_request_guard_is_rechecked_after_wait_and_before_failover(self):
         import httpx

@@ -52,6 +52,7 @@ from .creditreserve import load_account_json, sync_credential_aliases, validate_
 from .errtext import err_text
 from .filelock import account_mutation_lock, file_lock
 
+
 class AccountExistsError(ValueError):
     """Raised when an import attempts to replace an existing account without consent."""
 
@@ -265,6 +266,18 @@ def _account_http_client(auth: dict, *, lane: str = ''):
     return _risk_checked_client(client, auth) if '_risk_auth_dir' in auth else client
 
 
+def _request_error(exc: Exception) -> str:
+    """出站错误的原文可能含认证头和代理回显，只保留类型或固定提示。"""
+    from . import egress
+    if isinstance(exc, httpx.PoolTimeout):
+        return err_text(exc)
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return f'请求超时（{type(exc).__name__}）'
+    if isinstance(exc, egress.EgressError):
+        return egress._safe_error(exc)
+    return type(exc).__name__
+
+
 def _login_net_hint(proxy_name: str, exc: Exception) -> str:
     """把「扫码登录」出站的网络错误翻成可执行的中文提示（issue #194）。
 
@@ -278,7 +291,7 @@ def _login_net_hint(proxy_name: str, exc: Exception) -> str:
     detail = type(exc).__name__
     if proxy_name:
         return (
-            f'线路「{proxy_name}」连不上腾讯登录接口：{detail}。'
+            f'线路「{config.safe_route_name(proxy_name)}」连不上腾讯登录接口：{detail}。'
             '常见原因：这条线路访问不了国内域名、需要额外认证、或已经失效 —— '
             '换一条线路，或先在弹窗里关掉它再试'
         )
@@ -1438,7 +1451,7 @@ async def compensation_status(access_token: str | dict,
             return False, {}, '查询返回结构无法识别'
         return True, data, '已查询'
     except Exception as exc:  # noqa: BLE001
-        return False, {}, f'查询异常: {err_text(exc)}'
+        return False, {}, f'查询异常: {_request_error(exc)}'
 
 
 async def claim_compensation(access_token: str | dict,
@@ -1480,7 +1493,7 @@ async def claim_compensation(access_token: str | dict,
         # 业务错误：**不是**故障（HTTP 多半还是 200，只是信封里的 code != 0）
         return 'nothing', 0, f'无可领补偿（code={code}）'
     except Exception as exc:  # noqa: BLE001
-        return 'failed', 0, f'领取异常: {err_text(exc)}'
+        return 'failed', 0, f'领取异常: {_request_error(exc)}'
 
 
 def compensation_already_claimed(data: object) -> bool:
@@ -1885,6 +1898,7 @@ async def fetch_models(
         else ['/console/enterprises/personal/models']
     )
 
+    from . import egress
     denied = False
 
     async def _probe(paths: list[str], *,
@@ -1929,8 +1943,11 @@ async def fetch_models(
                             on_failure(status, signal, wait)
                         return None, upstreamerrors.AUTH_MESSAGES.get(signal, f'code={business}')
             return None, f'code={last_code}'
-        except (httpx.ReadError, httpx.RemoteProtocolError):
-            # 读到一半的响应无法判定账号状态，不能自动换号重发。
+        except (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout,
+                httpx.RemoteProtocolError, httpx.DecodingError, httpx.ProxyError,
+                httpx.HTTPStatusError, TimeoutError, ConnectionResetError, BrokenPipeError,
+                egress.EgressError):
+            # 代理拒绝或请求可能已经到达上游，不能自动换号重发。
             denied = True
             if on_failure:
                 on_failure(502, 'auth_gateway_unavailable', None)
@@ -2806,7 +2823,7 @@ async def probe_account(auth: dict, model: str = DEFAULT_PROBE_MODEL, *,
                     return await _probe_stream(resp, model, started, wait_info)
         return False, '所有候选路径均不可用'
     except Exception as exc:  # noqa: BLE001
-        return False, f'请求异常: {err_text(exc)}'
+        return False, f'请求异常: {_request_error(exc)}'
     finally:
         guard.release()
 
@@ -2844,6 +2861,9 @@ def _dispatch_rejection(response) -> tuple[int, str, str, int | None] | None:
             raw = ''
     if 300 <= status < 400:
         return status, str(status), 'auth_gateway_unavailable', upstreamerrors.retry_seconds(headers)
+    if status == 407:
+        # 代理要求认证并不代表账号异常，也不能换路径或换号重发。
+        return 502, '407', 'auth_gateway_unavailable', upstreamerrors.retry_seconds(headers)
     code, message = _parse_error_body(raw, status)
     signal = _dispatch_auth_signal(status, raw, headers, code)
     key = str(code).strip()
@@ -3154,7 +3174,7 @@ async def registration_status(auth: dict) -> tuple[bool, str]:
             return False, _NEEDS_REGION_MSG
         return False, f'注册状态未知 code={code}'
     except Exception as exc:  # noqa: BLE001
-        return False, f'查询注册状态异常: {err_text(exc)}'
+        return False, f'查询注册状态异常: {_request_error(exc)}'
 
 
 async def detect_region(auth: dict) -> tuple[bool, str, str]:
@@ -3199,7 +3219,7 @@ async def detect_region(auth: dict) -> tuple[bool, str, str]:
             )
         return True, ios2, f'检测到地区 {ios2}'
     except Exception as exc:  # noqa: BLE001
-        return False, '', f'检测地区异常: {err_text(exc)}'
+        return False, '', f'检测地区异常: {_request_error(exc)}'
 
 
 async def submit_region(auth: dict, region_code: str) -> tuple[bool, str]:
@@ -3251,7 +3271,7 @@ async def submit_region(auth: dict, region_code: str) -> tuple[bool, str]:
             return True, f'地区已提交（{code_upper}）'
         return False, f'提交地区失败 code={code}'
     except Exception as exc:  # noqa: BLE001
-        return False, f'提交地区异常: {err_text(exc)}'
+        return False, f'提交地区异常: {_request_error(exc)}'
 
 
 async def _region_fields(ios2: str, auth: dict | None = None) -> tuple[str, str, str]:
@@ -3324,7 +3344,7 @@ async def claim_trial(auth: dict) -> tuple[bool, str]:
             return True, 'trial 此前已领取（幂等）'
         return False, f'领取 trial 失败 code={code}'
     except Exception as exc:  # noqa: BLE001
-        return False, f'领取 trial 异常: {err_text(exc)}'
+        return False, f'领取 trial 异常: {_request_error(exc)}'
 
 
 async def init_global_account(
