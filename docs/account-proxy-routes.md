@@ -272,3 +272,17 @@ uid 做加权 rendezvous 哈希稳定映射到线路（100 个号场景推荐：
   （上游约 5 秒热重载；旧版上游忽略未知段）。PUT 仅会话管理员。
 
 导入/重登时若账号条目明确给出 `priority` 会保留（0 清除）；未提供则沿用旧文件值。
+
+## 账号路由编排（账号优先级层）
+
+账号页右上角「原版 / 新版」可切到 CPA 风格的账号路由编排（默认原版，不影响旧用户）。
+每个账号文件顶层可写整数 `priority`（-1000~1000，缺省 0，0 写回时清除该键）；
+上游选号先过滤冷却/禁用/在途/保底/成本层，再只在最高可用 priority 层内按原有
+三因子权重与手写 `weight` 选号，上层全不可用时才降级下一层；会话粘性绑定号低于
+当前可用最高层时自动解绑转移。旧账号文件没有该字段时行为与升级前一致。
+
+网关策略 `GET/PUT /api/accounts/routing` 保存到面板设置并在存在 `WB_UPSTREAM_CONFIG`
+时镜像到其 `account_routing` 段（上游约 5 秒热重载；旧版上游忽略未知段）：
+`strategy`=`weighted_round_robin`（默认）|`round_robin`|`priority_fill`，
+`affinity`/`affinity_ttl_seconds`，`failover`=`tier_fallback`（默认）|`fail_closed`
+（仅最高配置层可接单，该层无可用账号直接报错，不降级）。
