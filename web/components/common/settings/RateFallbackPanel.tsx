@@ -1,20 +1,14 @@
 'use client';
 
-/**
- * 「设置 → 模型管理」：6004 限流自动回退规则。
- *
- * 默认为空（opt-in），避免在未告知管理员的情况下从免费模型静默切到付费模型消耗积分。
- * 规则只在当前请求触发上游 6004 / model_cooling 限流时生效，最多重试一次；原模型冷却
- * 恢复后，后续请求仍优先使用原模型。
- */
-import {useCallback, useEffect, useState} from 'react';
-import {Plus, Trash2} from 'lucide-react';
+import {useEffect, useRef, useState} from 'react';
+import {CircleAlert, Plus, Save, Trash2} from 'lucide-react';
 
-import {settingsApi} from '@/lib/api';
+import {settingsApi, type RateFallbackStatus} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
 import {RichText} from '@/lib/i18n/rich-text';
 import {notify} from '@/lib/toast';
 import type {ModelInfo} from '@/lib/types';
+import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {Button} from '@/components/ui/button';
 import {Label} from '@/components/ui/label';
 import {
@@ -33,137 +27,240 @@ import {
   TableRow,
 } from '@/components/ui/table';
 
-export function RateFallbackPanel({
-  models,
-  isAdmin,
-}: {
-  models: ModelInfo[];
-  isAdmin: boolean;
+type Rules = RateFallbackStatus['rules'];
+
+// /api/models 去掉国内版前缀，保留 global:。存量规则可能仍有 cn:。
+function modelKey(id: string) {
+  return id.trim().replace(/^cn:/, '');
+}
+
+function sameRules(a: Rules, b: Rules) {
+  return Object.keys(a).length === Object.keys(b).length &&
+    Object.entries(a).every(([key, value]) => Object.hasOwn(b, key) && b[key] === value);
+}
+
+function validRules(rules: Rules) {
+  return !!rules && typeof rules === 'object' && !Array.isArray(rules) &&
+    Object.entries(rules).every(([key, value]) => !!key.trim() && typeof value === 'string' && !!value.trim());
+}
+
+async function readStatus() {
+  const status = await settingsApi.rateFallbackStatus();
+  if (!status || typeof status.enabled !== 'boolean' ||
+      !['default', 'database', 'environment'].includes(status.source) || !validRules(status.rules)) {
+    return null;
+  }
+  return status;
+}
+
+function ModelPicker({label, value, options, disabled, onChange}: {
+  label: string;
+  value: string;
+  options: string[];
+  disabled: boolean;
+  onChange: (value: string) => void;
 }) {
   const t = useT();
-  const [rules, setRules] = useState<Record<string, string>>({});
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <Label className="text-xs text-muted-foreground">{label}</Label>
+      <Select value={value} onValueChange={onChange} disabled={disabled || !options.length}>
+        <SelectTrigger className="w-full bg-background" aria-label={label} title={value || undefined}>
+          <SelectValue placeholder={t('chat.selectModel')}>
+            {value && <span className="truncate">{value}</span>}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent className="w-[var(--radix-select-trigger-width)]">
+          {options.map(id => (
+            <SelectItem key={id} value={id} className="whitespace-normal wrap-anywhere">{id}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
+export function RateFallbackPanel({models, isAdmin}: {models: ModelInfo[]; isAdmin: boolean}) {
+  const t = useT();
+  const [status, setStatus] = useState<RateFallbackStatus | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [source, setSource] = useState('');
   const [target, setTarget] = useState('');
   const [saving, setSaving] = useState(false);
-
-  const load = useCallback(async () => {
-    try {
-      const data = await settingsApi.rateFallback();
-      setRules(data ?? {});
-    } catch {
-      setRules({});
-    }
-  }, []);
+  const pending = useRef<Promise<void> | null>(null);
+  const mounted = useRef(false);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let active = true;
+    mounted.current = true;
+    readStatus().then(
+      data => {
+        if (!active) return;
+        if (data) setStatus(data);
+        else setFailed(true);
+      },
+      () => { if (active) setFailed(true); },
+    );
+    return () => {
+      active = false;
+      mounted.current = false;
+    };
+  }, [attempt]);
 
-  const save = async (next: Record<string, string>, okMsg: string) => {
+  const rules = status?.rules ?? {};
+  const editable = isAdmin && !!status?.enabled;
+  const fromEnv = status?.source === 'environment';
+  const ids = [...new Set(models.map(m => modelKey(m.id)).filter(id => id && !id.includes('*')))];
+  const selected = ids.includes(source) ? source : '';
+  const targets = selected ? ids.filter(id => id !== selected &&
+    id.startsWith('global:') === selected.startsWith('global:')) : [];
+  const existing = Object.keys(rules).find(id => modelKey(id) === selected);
+  const canSave = editable && !saving && targets.includes(target) &&
+    (!existing || modelKey(rules[existing]) !== target);
+  const saveText = existing ? t('common.save') : t('settings.rateFallbackAdd');
+  const envNote = fromEnv ? t('settings.rateFallbackEnvironment') : '';
+
+  function save(src: string, dst?: string) {
+    // 同一帧的第二次点击也须等待写入，不能提前关闭确认框。
+    if (pending.current) return pending.current;
+    if (!editable || !status || (dst && !canSave)) return;
     setSaving(true);
-    try {
+    pending.current = (async () => {
+      // API 一次替换整张表。确认前后配置有变时给管理员看新版，重新确认再写入。
+      const latest = await readStatus();
+      if (!mounted.current) return;
+      if (!latest) throw new Error(t('state.loadFailed'));
+      if (!latest.enabled || latest.source !== status.source || !sameRules(latest.rules, rules)) {
+        setStatus(latest);
+        notify.err(t('settings.rateFallbackChanged'));
+        return;
+      }
+      const next = {...rules};
+      for (const key of Object.keys(next)) {
+        if (modelKey(key) === modelKey(src)) delete next[key];
+      }
+      if (dst) next[src] = dst;
       const saved = await settingsApi.saveRateFallback(next);
-      setRules(saved ?? next);
-      notify.ok(okMsg);
-    } catch (exc) {
-      notify.err(exc instanceof Error ? exc.message : String(exc));
-    } finally {
+      if (!validRules(saved) || !sameRules(saved, next)) throw new Error(t('settings.rateFallbackUnconfirmed'));
+      if (!mounted.current) return;
+      setStatus({rules: saved, source: 'database', enabled: true});
+      setSource('');
+      setTarget('');
+      notify.ok(dst ? t('settings.rateFallbackSaved') : t('settings.rateFallbackRemoved'));
+    })().finally(() => {
+      pending.current = null;
       setSaving(false);
-    }
-  };
+    });
+    return pending.current;
+  }
 
   return (
-    <div className="space-y-4">
-      <div className="rounded-[20px] bg-muted p-4">
-        <div className="mb-1 text-sm font-medium">{t('settings.rateFallbackTitle')}</div>
-        <div className="mb-3 text-[11px] text-muted-foreground">
-          <RichText text={t('settings.rateFallbackDesc')} />
+    <section className="min-w-0 overflow-hidden rounded-[20px] bg-muted">
+      <div className="space-y-3 p-4">
+        <div className="space-y-1">
+          <h3 className="text-sm font-medium">{t('settings.rateFallbackTitle')}</h3>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            <RichText text={t('settings.rateFallbackDesc')} />
+          </p>
         </div>
-        <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-4">
-          <div className="space-y-1.5">
-            <Label className="text-[11px] text-muted-foreground">{t('settings.rateFallbackSource')}</Label>
-            <Select value={source} onValueChange={setSource} disabled={!isAdmin || saving}>
-              <SelectTrigger className="bg-background" aria-label={t('settings.rateFallbackSource')}>
-                <SelectValue placeholder={t('chat.selectModel')} />
-              </SelectTrigger>
-              <SelectContent>
-                {models.map((m) => (
-                  <SelectItem key={m.id} value={m.id}>{m.id}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+        {failed ? (
+          <div role="alert" className="flex items-center justify-between gap-2 text-xs">
+            {t('state.loadFailed')}
+            <Button variant="outline" size="sm" onClick={() => {
+              setFailed(false);
+              setAttempt(n => n + 1);
+            }}>{t('state.retry')}</Button>
           </div>
-          <div className="space-y-1.5">
-            <Label className="text-[11px] text-muted-foreground">{t('settings.rateFallbackTarget')}</Label>
-            <Select value={target} onValueChange={setTarget} disabled={!isAdmin || saving}>
-              <SelectTrigger className="bg-background" aria-label={t('settings.rateFallbackTarget')}>
-                <SelectValue placeholder={t('chat.selectModel')} />
-              </SelectTrigger>
-              <SelectContent>
-                {models.map((m) => (
-                  <SelectItem key={m.id} value={m.id}>{m.id}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="sm:col-span-2">
-            <Button
-              className="rounded-full"
-              disabled={!isAdmin || saving || !source || !target || source === target}
-              onClick={() => {
-                void save({...rules, [source]: target}, t('settings.rateFallbackSaved'));
-                setSource('');
+        ) : !status ? (
+          <p role="status" className="text-xs text-muted-foreground">{t('common.loading')}</p>
+        ) : !status.enabled || fromEnv ? (
+          <p role="status" className="flex items-start gap-2 text-xs leading-relaxed">
+            <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            {status.enabled ? envNote : t('settings.rateFallbackDisabled')}
+          </p>
+        ) : null}
+        {editable && (
+          <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+            <ModelPicker
+              label={t('settings.rateFallbackSource')}
+              options={ids}
+              value={selected}
+              disabled={saving}
+              onChange={value => {
+                setSource(value);
                 setTarget('');
               }}
-            >
-              <Plus />
-              {t('settings.rateFallbackAdd')}
-            </Button>
+            />
+            <ModelPicker
+              label={t('settings.rateFallbackTarget')}
+              options={targets}
+              value={targets.includes(target) ? target : ''}
+              disabled={saving}
+              onChange={setTarget}
+            />
+            <ConfirmDialog
+              trigger={
+                <Button className="rounded-full" disabled={!canSave}>
+                  {existing ? <Save /> : <Plus />}
+                  {saveText}
+                </Button>
+              }
+              contentClassName="overflow-y-auto"
+              title={t('settings.rateFallbackConfirm')}
+              description={[t('settings.rateFallbackCost', {source, target}), envNote].filter(Boolean).join(' ')}
+              confirmText={t('common.save')}
+              confirmDisabled={!canSave}
+              onConfirm={() => save(source, target)}
+            />
           </div>
-        </div>
+        )}
+        {editable && (!ids.length || (selected && !targets.length)) && (
+          <p role="status" className="text-xs text-muted-foreground">{t('settings.rateFallbackNoTargets')}</p>
+        )}
       </div>
-
-      <div className="overflow-hidden rounded-[20px] bg-muted">
+      {status && (Object.keys(rules).length ? (
         <Table>
           <TableHeader>
-            <TableRow className="border-b border-border/60 hover:bg-transparent">
-              <TableHead className="pl-4 text-[11px] text-muted-foreground">{t('settings.rateFallbackSource')}</TableHead>
-              <TableHead className="text-[11px] text-muted-foreground">{t('settings.rateFallbackTarget')}</TableHead>
-              {isAdmin && <TableHead className="pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
+            <TableRow className="border-y border-border/60 hover:bg-transparent">
+              <TableHead className="pl-4 text-xs">{t('settings.rateFallbackSource')}</TableHead>
+              <TableHead className="text-xs">{t('settings.rateFallbackTarget')}</TableHead>
+              {editable && <TableHead className="pr-4 text-right text-xs">{t('accounts.colActions')}</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
             {Object.entries(rules).map(([src, dst]) => (
               <TableRow key={src} className="border-b border-border/40">
-                <TableCell className="pl-4 font-mono text-xs">{src}</TableCell>
-                <TableCell className="font-mono text-xs text-muted-foreground">{dst}</TableCell>
-                {isAdmin && (
+                <TableCell className="pl-4 font-mono text-xs whitespace-normal wrap-anywhere">{src}</TableCell>
+                <TableCell className="font-mono text-xs whitespace-normal wrap-anywhere">{dst}</TableCell>
+                {editable && (
                   <TableCell className="pr-4 text-right">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 rounded-md text-red-500 hover:text-red-600"
-                      disabled={saving}
-                      onClick={() => {
-                        const next = {...rules};
-                        delete next[src];
-                        void save(next, t('settings.rateFallbackRemoved'));
-                      }}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    <ConfirmDialog
+                      trigger={
+                        <Button variant="ghost" size="icon" className="size-8 text-destructive" disabled={saving}
+                          aria-label={t('settings.rateFallbackDelete', {source: src, target: dst})}>
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      }
+                      contentClassName="overflow-y-auto"
+                      title={t('settings.rateFallbackDelete', {source: src, target: dst})}
+                      description={[t('settings.rateFallbackDeleteHint'), envNote].filter(Boolean).join(' ')}
+                      destructive
+                      confirmDisabled={saving}
+                      confirmText={t('common.delete')}
+                      onConfirm={() => save(src)}
+                    />
                   </TableCell>
                 )}
               </TableRow>
             ))}
           </TableBody>
         </Table>
-        {!Object.keys(rules).length && (
-          <div className="py-10 text-center text-xs text-muted-foreground">
-            {t('settings.rateFallbackEmpty')}
-          </div>
-        )}
-      </div>
-    </div>
+      ) : (
+        <p className="border-t border-border/60 px-4 py-5 text-center text-xs text-muted-foreground">
+          {t('settings.rateFallbackEmpty')}
+        </p>
+      ))}
+    </section>
   );
 }

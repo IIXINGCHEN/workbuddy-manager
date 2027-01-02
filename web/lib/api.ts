@@ -1176,6 +1176,12 @@ export const proxyApi = {
     put<ChatProxyState>('/api/settings/chat-proxy', {chat_uses_socks: chatUsesSocks}),
 };
 
+export interface RateFallbackStatus {
+  rules: Record<string, string>;
+  enabled: boolean;
+  source: 'environment' | 'database' | 'default';
+}
+
 export const settingsApi = {
   upstream: () => get<UpstreamConfig>('/api/settings/upstream'),
   saveUpstream: (body: Record<string, unknown>) =>
@@ -1196,7 +1202,7 @@ export const settingsApi = {
   modelMap: () => get<Record<string, string>>('/api/settings/model-map'),
   saveModelMap: (body: Record<string, string>) =>
     post<Record<string, string>>('/api/settings/model-map', body),
-  rateFallback: () => get<Record<string, string>>('/api/settings/rate-fallback'),
+  rateFallbackStatus: () => get<RateFallbackStatus>('/api/settings/rate-fallback/status'),
   saveRateFallback: (body: Record<string, string>) =>
     post<Record<string, string>>('/api/settings/rate-fallback', body),
   users: () => get<UserItem[]>('/api/users'),
